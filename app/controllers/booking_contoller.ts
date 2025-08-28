@@ -1,3 +1,4 @@
+/* eslint-disable @typescript-eslint/naming-convention */
 import { HttpContext } from '@adonisjs/core/http'
 import type { BookingType } from '#types/index'
 // import { sendEmailNotifications } from '#utils/sendMail/mail_sender'
@@ -152,8 +153,20 @@ export default class BookingController {
   async orderCreate({ request, response }: HttpContext): Promise<void> {
     try {
       const body = await request.body()
-      // eslint-disable-next-line @typescript-eslint/naming-convention
-      const { note, line_items, order_number } = await createBookingValidator.validate(body)
+      const {
+        note,
+        location,
+        date,
+        time,
+        varients,
+        color,
+        size,
+        frame,
+        type,
+        registration,
+        line_items,
+        order_number,
+      } = await createBookingValidator.validate(body)
 
       let variantId = null
       let productDetail = null
@@ -186,7 +199,21 @@ export default class BookingController {
 
       const shopifyLineItems = [{ variant_id: variantId, quantity: 1 }]
       const shopifyOrderPayload = {
-        order: { line_items: shopifyLineItems, note },
+        order: {
+          line_items: shopifyLineItems,
+          note,
+          note_attributes: [
+            { name: 'location', value: location || '' },
+            { name: 'date', value: date || '' },
+            { name: 'time', value: time || '' },
+            { name: 'varients', value: varients || '' },
+            { name: 'color', value: color || '' },
+            { name: 'size', value: size || '' },
+            { name: 'registration', value: registration || '' },
+            { name: 'frame', value: frame || '' },
+            { name: 'type', value: type || '' },
+          ],
+        },
       }
 
       try {
@@ -207,6 +234,15 @@ export default class BookingController {
           message: note,
           product: productDetail?.title || 'N/A',
           price: shopifyOrder?.total_price ? `${shopifyOrder.total_price}$` : 'N/A',
+          location: location || '',
+          date: date || '',
+          time: time || '',
+          varients: varients || '',
+          color: color || '',
+          size: size || '',
+          registration: registration || '',
+          frame: frame || '',
+          type: type || '',
           status: 'in-process',
         }
 

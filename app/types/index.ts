@@ -6,6 +6,14 @@ export interface BookingType {
   phone: string
   product: string
   price: string
-  terms_and_condition: boolean
+  location: string
+  date: string
+  time: string
+  varients: string
+  color: string
+  size: string
+  registration: string
+  frame: string
+  type: string
   status: 'in-process' | 'canceled' | 'completed'
 }
