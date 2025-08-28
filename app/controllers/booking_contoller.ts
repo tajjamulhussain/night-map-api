@@ -153,20 +153,8 @@ export default class BookingController {
   async orderCreate({ request, response }: HttpContext): Promise<void> {
     try {
       const body = await request.body()
-      const {
-        note,
-        location,
-        date,
-        time,
-        varients,
-        color,
-        size,
-        frame,
-        type,
-        registration,
-        line_items,
-        order_number,
-      } = await createBookingValidator.validate(body)
+      const { location, date, time, varients, color, size, frame, type, registration, line_items } =
+        await createBookingValidator.validate(body)
 
       let variantId = null
       let productDetail = null
@@ -201,7 +189,6 @@ export default class BookingController {
       const shopifyOrderPayload = {
         order: {
           line_items: shopifyLineItems,
-          note,
           note_attributes: [
             { name: 'location', value: location || '' },
             { name: 'date', value: date || '' },
@@ -230,8 +217,7 @@ export default class BookingController {
 
         const newOrder: Partial<BookingType> = {
           order_id: shopifyOrder.id,
-          order_number: shopifyOrder.order_number || order_number,
-          message: note,
+          order_number: shopifyOrder.order_number,
           product: productDetail?.title || 'N/A',
           price: shopifyOrder?.total_price ? `${shopifyOrder.total_price}$` : 'N/A',
           location: location || '',

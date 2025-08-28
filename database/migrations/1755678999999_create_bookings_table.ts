@@ -6,10 +6,10 @@ export default class extends BaseSchema {
   async up() {
     this.schema.createTable(this.tableName, (table) => {
       table.increments('id').primary()
-      table.integer('order_id').notNullable()
+      table.bigint('order_id').notNullable()
       table.integer('order_number').notNullable()
-      table.string('message').notNullable()
-      table.string('product').notNullable()
+      table.string('message').nullable()
+      table.string('product').nullable()
       table.string('price').notNullable()
       table.string('location').nullable()
       table.string('date').nullable()

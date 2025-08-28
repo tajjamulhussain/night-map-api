@@ -27,8 +27,6 @@ import vine from '@vinejs/vine'
 
 export const createBookingValidator = vine.compile(
   vine.object({
-    note: vine.string().trim(),
-    order_number: vine.number(),
     line_items: vine.array(
       vine.object({
         variant_id: vine.number(),
