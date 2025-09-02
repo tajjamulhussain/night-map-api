@@ -1,6 +1,8 @@
+/* eslint-disable @typescript-eslint/naming-convention */
 import { HttpContext } from '@adonisjs/core/http'
 import type { BookingType } from '#types/index'
 // import { sendEmailNotifications } from '#utils/sendMail/mail_sender'
+import axios from 'axios'
 import Booking from '#models/booking'
 import { createBookingValidator } from '#validators/booking_validators'
 import HttpCodes from '../enums/http_codes.js'
@@ -50,110 +52,11 @@ export default class BookingController {
    * @response 500 {Object} An error occurred while processing the order.
    **/
 
-  //   async orderCreate({ request, response }: HttpContext): Promise<void> {
-  //     try {
-  //       const body = request.body()
-  //       // eslint-disable-next-line @typescript-eslint/naming-convention
-  //       const { token, note, line_items, order_number, note_attributes } =
-  //         await createBookingValidator.validate(body)
-
-  //       // Try to get productId from first line_item (if present)
-  //       const productId =
-  //         line_items &&
-  //         line_items[0] &&
-  //         ('product_id' in line_items[0]
-  //           ? (line_items[0] as any).product_id
-  //           : (line_items[0] as any).id)
-  //       let productDetail = null
-  //       if (productId) {
-  //         try {
-  //           const productEndpoint = `/admin/api/2025-07/products/${productId}.json`
-  //           // Use GET for product details
-  //           const productResponse = await usePost(productEndpoint, { method: 'GET' })
-  //           if (productResponse && productResponse.data && productResponse.data.product) {
-  //             productDetail = productResponse.data.product
-  //           }
-  //         } catch (err) {
-  //           console.error('Failed to fetch product details:', err)
-  //         }
-  //       }
-
-  //       // Prepare Shopify order payload
-  //       const shopifyOrderPayload = {
-  //         order: {
-  //           line_items,
-  //           note,
-  //           note_attributes,
-  //         },
-  //       }
-
-  //       // Place order in Shopify
-  //       try {
-  //         const shopifyOrderEndpoint = `/admin/api/2025-07/orders.json`
-  //         const shopifyResponse = await usePost(shopifyOrderEndpoint, shopifyOrderPayload)
-  //         // Shopify response is likely wrapped in .data
-  //         const shopifyOrder =
-  //           shopifyResponse && shopifyResponse.data && shopifyResponse.data.order
-  //             ? shopifyResponse.data.order
-  //             : null
-  //         if (!shopifyOrder || !shopifyOrder.id) {
-  //           return response.internalServerError({
-  //             code: 500,
-  //             message: 'Failed to create order in Shopify',
-  //             error: shopifyResponse,
-  //           })
-  //         }
-
-  //         // Save consultation in DB (only required fields)
-  //         const newConsultation: Partial<BookingType> = {
-  //           order_id: shopifyOrder.id,
-  //           checkout_token: token,
-  //           order_number: shopifyOrder.order_number || order_number,
-  //           message: note,
-  //           product: productDetail ? productDetail.title : line_items[0]?.name || '',
-  //           price: productDetail
-  //             ? productDetail.variants[0]?.price + '$'
-  //             : line_items[0]?.price + '$',
-  //           terms_and_condition:
-  //             note_attributes.find((attr: Attribute) => attr.name === 'terms_and_condition')
-  //               ?.value === 'true',
-  //           status: 'in-process',
-  //         }
-  //         const consultation = await Booking.create(newConsultation)
-
-  //         return response.created({
-  //           code: 200,
-  //           message: 'Order created successfully',
-  //           result: consultation,
-  //         })
-  //       } catch (shopifyError) {
-  //         console.error('Shopify order creation failed:', shopifyError)
-  //         return response.internalServerError({
-  //           code: 500,
-  //           message: 'Failed to create order in Shopify',
-  //           error: shopifyError?.response?.data || shopifyError.toString(),
-  //         })
-  //       }
-  //     } catch (error) {
-  //       console.error('error ==>', error)
-  //       if (error.code === 'E_VALIDATION_ERROR') {
-  //         return response.status(error.status).json({
-  //           code: error.status,
-  //           message: 'Validation failed',
-  //           errors: error.messages[0].message,
-  //         })
-  //       }
-  //       return response.internalServerError({
-  //         code: 500,
-  //         message: 'An error occurred while processing the order.',
-  //       })
-  //     }
-  //   }
   async orderCreate({ request, response }: HttpContext): Promise<void> {
     try {
       const body = await request.body()
-      // eslint-disable-next-line @typescript-eslint/naming-convention
-      const { note, line_items, order_number } = await createBookingValidator.validate(body)
+      const { location, date, time, varients, color, size, frame, type, registration, line_items } =
+        await createBookingValidator.validate(body)
 
       let variantId = null
       let productDetail = null
@@ -186,7 +89,20 @@ export default class BookingController {
 
       const shopifyLineItems = [{ variant_id: variantId, quantity: 1 }]
       const shopifyOrderPayload = {
-        order: { line_items: shopifyLineItems, note },
+        order: {
+          line_items: shopifyLineItems,
+          note_attributes: [
+            { name: 'location', value: location || '' },
+            { name: 'date', value: date || '' },
+            { name: 'time', value: time || '' },
+            { name: 'varients', value: varients || '' },
+            { name: 'color', value: color || '' },
+            { name: 'size', value: size || '' },
+            { name: 'registration', value: registration || '' },
+            { name: 'frame', value: frame || '' },
+            { name: 'type', value: type || '' },
+          ],
+        },
       }
 
       try {
@@ -203,10 +119,18 @@ export default class BookingController {
 
         const newOrder: Partial<BookingType> = {
           order_id: shopifyOrder.id,
-          order_number: shopifyOrder.order_number || order_number,
-          message: note,
+          order_number: shopifyOrder.order_number,
           product: productDetail?.title || 'N/A',
           price: shopifyOrder?.total_price ? `${shopifyOrder.total_price}$` : 'N/A',
+          location: location || '',
+          date: date || '',
+          time: time || '',
+          varients: varients || '',
+          color: color || '',
+          size: size || '',
+          registration: registration || '',
+          frame: frame || '',
+          type: type || '',
           status: 'in-process',
         }
 
@@ -240,7 +164,113 @@ export default class BookingController {
       })
     }
   }
+  /**
+   * @orderCheckout
+   * @description Create a new order record
+   * @requestBody <createBookingValidator>
+   * @response 200 {Object} Order created successfully.
+   * @response 402 {Object} Missing required fields.
+   * @response 500 {Object} An error occurred while processing the order.
+   **/
 
+  async orderCheckout({ request, response }: HttpContext): Promise<void> {
+    try {
+      const body = await request.body()
+      const { location, date, time, varients, color, size, frame, type, registration, line_items } =
+        await createBookingValidator.validate(body)
+
+      let variantId = null
+
+      if (line_items?.[0]?.variant_id) {
+        variantId = line_items[0].variant_id
+      }
+
+      if (!variantId) {
+        return response.badRequest({
+          code: 400,
+          message: 'Product variant not found. Cannot proceed.',
+        })
+      }
+
+      // Convert variant ID to Storefront GID format
+      const storefrontVariantId = `gid://shopify/ProductVariant/${variantId}`
+      console.log('storefrontVariantId :>> ', storefrontVariantId)
+
+      const graphqlQuery = {
+        query: `
+        mutation cartCreate($input: CartInput!) {
+          cartCreate(input: $input) {
+            cart {
+              id
+              checkoutUrl
+            }
+            userErrors {
+              field
+              message
+            }
+          }
+        }
+      `,
+        variables: {
+          input: {
+            lines: [
+              {
+                quantity: 1,
+                merchandiseId: storefrontVariantId,
+              },
+            ],
+            attributes: [
+              { key: 'location', value: location || '' },
+              { key: 'date', value: date || '' },
+              { key: 'time', value: time || '' },
+              { key: 'varients', value: varients || '' },
+              { key: 'color', value: color || '' },
+              { key: 'size', value: size || '' },
+              { key: 'registration', value: registration || '' },
+              { key: 'frame', value: frame || '' },
+              { key: 'type', value: type || '' },
+            ],
+          },
+        },
+      }
+      const storefrontToken = process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN
+      const storeDomain = process.env.SHOPIFY_API_URL
+
+      const shopifyResponse = await axios.post(
+        `${storeDomain}/api/2025-07/graphql.json`,
+        graphqlQuery,
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Shopify-Storefront-Access-Token': storefrontToken,
+          },
+        }
+      )
+
+      const cartData = shopifyResponse?.data?.data?.cartCreate
+
+      if (!cartData?.cart?.checkoutUrl) {
+        return response.internalServerError({
+          code: 500,
+          message: 'Failed to create Shopify cart',
+          error: cartData?.userErrors || 'Unknown error',
+        })
+      }
+
+      return response.created({
+        code: 200,
+        message: 'Checkout created successfully',
+        checkoutUrl: cartData.cart.checkoutUrl,
+      })
+    } catch (error) {
+      console.error('Checkout creation error =>', error)
+      return response.internalServerError({
+        code: 500,
+        message: 'An error occurred while creating checkout.',
+        error: error.message || error,
+      })
+    }
+  }
   async orderCancel({ request, response }: HttpContext): Promise<void> {
     try {
       const orderNumber = request.param('id') // Keep it as string
