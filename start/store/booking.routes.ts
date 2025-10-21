@@ -4,10 +4,12 @@ const BookingController = () => import('#controllers/booking_contoller')
 
 router
   .group(() => {
-    router.post('/booking', [BookingController, 'orderCreate'])
+    // router.post('/booking', [BookingController, 'orderCreate'])
+    router.post('webhooks/order-paid', [BookingController, 'shopifyOrderPaid'])
     router.post('/checkout', [BookingController, 'orderCheckout'])
+    // router.post('/upload', [BookingController, 'uploadImage'])
 
-    router.get('/booking', [BookingController, 'index'])
-    router.post('/booking/:id', [BookingController, 'orderCancel'])
+    // router.get('/booking', [BookingController, 'index'])
+    // router.post('/booking/:id', [BookingController, 'orderCancel'])
   })
   .prefix('api/v1')

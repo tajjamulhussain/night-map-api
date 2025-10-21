@@ -51,5 +51,6 @@ export const createBookingValidator = vine.compile(
     registration: vine.string().optional(),
     frame: vine.string().optional(),
     type: vine.string().optional(),
+    image_url: vine.string().optional(),
   })
 )

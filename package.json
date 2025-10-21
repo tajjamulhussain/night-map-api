@@ -42,6 +42,7 @@
     "@japa/runner": "^4.2.0",
     "@swc/core": "1.11.24",
     "@types/luxon": "^3.7.1",
+    "@types/mime-types": "^3.0.1",
     "@types/node": "^22.15.18",
     "eslint": "^9.26.0",
     "hot-hook": "^0.4.0",
@@ -58,8 +59,10 @@
     "@vinejs/vine": "^3.0.1",
     "adonis-autoswagger": "^3.73.0",
     "axios": "^1.11.0",
+    "form-data": "^4.0.4",
     "http-status-codes": "^2.3.0",
     "luxon": "^3.7.1",
+    "mime-types": "^3.0.1",
     "mysql2": "^3.14.3",
     "reflect-metadata": "^0.2.2"
   },
