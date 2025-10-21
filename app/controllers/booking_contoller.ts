@@ -10,7 +10,7 @@
 // import fs from 'node:fs/promises'
 // import path from 'node:path'
 // import FormData from 'form-data'
-import mime from 'mime-types'
+// import mime from 'mime-types'
 // // import Mail from '@adonisjs/mail/services/main'
 // import Env from '#start/env'
 
