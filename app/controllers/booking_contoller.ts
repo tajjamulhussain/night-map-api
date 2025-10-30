@@ -1483,7 +1483,7 @@ export default class BookingController {
           variantId: `gid://shopify/ProductVariant/${item.variant_id}`,
           quantity: item.quantity || 1,
           customAttributes: [
-            { key: 'image_url', value: uploadedImageUrl },
+            // Removed image_url (was here)
             { key: 'location', value: parsedBody.location || '' },
             { key: 'date', value: parsedBody.date || '' },
             { key: 'time', value: parsedBody.time || '' },
@@ -1509,8 +1509,7 @@ export default class BookingController {
             country: parsedBody.shipping_country || '',
             zip: parsedBody.shipping_zip || '',
           },
-          // Add note with image URL as backup
-          note: `Custom Image: ${uploadedImageUrl}`,
+          // note: `Custom Image: ${uploadedImageUrl}` removed
           tags: ['custom-print-order'],
         },
       }
