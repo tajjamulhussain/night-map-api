@@ -1499,10 +1499,10 @@ export default class BookingController {
       const draftOrderInput = {
         input: {
           lineItems,
-          email: parsedBody.customer_email || 'customer@example.com',
+          email: parsedBody.customer_email || '',
           shippingAddress: {
-            firstName: parsedBody.shipping_first_name || 'Customer',
-            lastName: parsedBody.shipping_last_name || 'Name',
+            firstName: parsedBody.shipping_first_name || '',
+            lastName: parsedBody.shipping_last_name || '',
             address1: parsedBody.shipping_address1 || '',
             city: parsedBody.shipping_city || '',
             province: parsedBody.shipping_province || '',
@@ -1557,132 +1557,7 @@ export default class BookingController {
       return response.internalServerError({ error: error.message })
     }
   }
-  // async shopifyOrderPaid({ request, response }: HttpContext) {
-  //   try {
-  //     const shopifyOrder = request.body()
-  //     console.log('✅ Shopify order received:', shopifyOrder.id)
 
-  //     const GELATO_API_KEY = Env.get('GELATO_API_KEY')
-  //     if (!GELATO_API_KEY) {
-  //       return response.internalServerError({ message: '❌ Missing Gelato API key' })
-  //     }
-
-  //     // 🚀 Use production endpoints
-  //     const GELATO_ORDER_URL = 'https://order.gelatoapis.com/v4/orders'
-  //     const GELATO_PRODUCTS_URL = 'https://product.gelatoapis.com/v3/products'
-
-  //     // ✅ Fetch product list once
-  //     let gelatoProducts: any[] = []
-  //     try {
-  //       const productRes = await axios.get(GELATO_PRODUCTS_URL, {
-  //         headers: {
-  //           'Authorization': `Bearer ${GELATO_API_KEY}`,
-  //           'Content-Type': 'application/json',
-  //         },
-  //       })
-  //       gelatoProducts = productRes.data.items || productRes.data.products || []
-  //       console.log(`✅ Loaded ${gelatoProducts.length} Gelato products`)
-  //     } catch (err) {
-  //       console.error('❌ Failed to fetch Gelato products:', err.response?.data || err.message)
-  //       return response.internalServerError({ message: 'Failed to fetch Gelato catalog' })
-  //     }
-
-  //     // 🧠 Find Gelato UID by title
-  //     function findGelatoUidByTitle(title: string) {
-  //       const match = gelatoProducts.find((p: any) =>
-  //         title.toLowerCase().includes(p.name?.toLowerCase())
-  //       )
-  //       return match ? match.uid : null
-  //     }
-
-  //     const customer = {
-  //       firstName: shopifyOrder.customer?.first_name || '',
-  //       lastName: shopifyOrder.customer?.last_name || '',
-  //       email: shopifyOrder.customer?.email || '',
-  //       phone: shopifyOrder.customer?.phone || '',
-  //     }
-
-  //     const shipping = shopifyOrder.shipping_address
-  //     const shippingAddress = {
-  //       companyName: shipping?.company || '',
-  //       firstName: shipping?.first_name || '',
-  //       lastName: shipping?.last_name || '',
-  //       addressLine1: shipping?.address1 || '',
-  //       addressLine2: shipping?.address2 || '',
-  //       city: shipping?.city || '',
-  //       postalCode: shipping?.zip || '',
-  //       stateCode: shipping?.province_code || '',
-  //       countryCode: shipping?.country_code || '',
-  //     }
-
-  //     const items: any[] = []
-  //     for (const [index, item] of (shopifyOrder.line_items || []).entries()) {
-  //       console.log('🧾 Line Item Debug:', {
-  //         title: item.title,
-  //         quantity: item.quantity,
-  //       })
-
-  //       const gelatoUid = findGelatoUidByTitle(item.title)
-  //       if (!gelatoUid) {
-  //         console.warn(`⚠️ Skipping "${item.title}" — no Gelato match found`)
-  //         continue
-  //       }
-
-  //       const fileUrl =
-  //         item.properties?.find((p: any) =>
-  //           ['image', 'file', 'file_url'].includes(p.name?.toLowerCase())
-  //         )?.value ||
-  //         item.image?.src ||
-  //         'https://via.placeholder.com/500.png'
-
-  //       items.push({
-  //         itemReferenceId: `item_${index + 1}`,
-  //         productUid: gelatoUid,
-  //         quantity: item.quantity,
-  //         files: [{ url: fileUrl }],
-  //       })
-  //     }
-
-  //     if (!items.length) {
-  //       console.error('❌ No valid Gelato items found.')
-  //       return response.badRequest({ message: 'No matching Gelato products found' })
-  //     }
-
-  //     const gelatoPayload = {
-  //       orderType: 'order',
-  //       orderReferenceId: `shopify_${shopifyOrder.id}`,
-  //       currency: shopifyOrder.currency || 'USD',
-  //       customer,
-  //       shippingAddress,
-  //       items,
-  //       metadata: {
-  //         shopify_order_id: shopifyOrder.id,
-  //         shopify_order_name: shopifyOrder.name,
-  //       },
-  //     }
-
-  //     console.log('📦 Final Gelato Payload:', JSON.stringify(gelatoPayload, null, 2))
-
-  //     const gelatoResponse = await axios.post(GELATO_ORDER_URL, gelatoPayload, {
-  //       headers: {
-  //         'Authorization': `Bearer ${GELATO_API_KEY}`,
-  //         'Content-Type': 'application/json',
-  //       },
-  //     })
-
-  //     console.log('✅ Gelato Order Created:', gelatoResponse.data)
-  //     return response.ok({
-  //       message: 'Order sent to Gelato successfully',
-  //       gelatoOrder: gelatoResponse.data,
-  //     })
-  //   } catch (error) {
-  //     console.error('❌ Gelato Order Error:', error.response?.data || error.message)
-  //     return response.internalServerError({
-  //       message: 'Failed to send order to Gelato',
-  //       error: error.response?.data || error.message,
-  //     })
-  //   }
-  // }
   async shopifyOrderPaid({ request, response }: HttpContext) {
     let shopifyOrder: any
 
