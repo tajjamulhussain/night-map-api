@@ -1,8 +1,20 @@
 import { HttpContext } from '@adonisjs/core/http'
 import axios from 'axios'
-import fs from 'node:fs'
+import fs, { promises as fsPromises } from 'node:fs'
+import path from 'node:path'
+import os from 'node:os'
+import { randomUUID } from 'node:crypto'
 import FormData from 'form-data'
 import Env from '#start/env'
+
+type DeferredImageUploadPayload = {
+  draftOrderId: string
+  tempFilePath: string
+  mimeType: string
+  originalName: string
+  fileSize: number
+  delayMs?: number
+}
 export default class BookingController {
   async orderCheckout({ request, response }: HttpContext) {
     try {
@@ -30,71 +42,8 @@ export default class BookingController {
 
       console.log(`🖼 Image File: ${imageFile.clientName}`)
 
-      const filePath = imageFile.tmpPath!
-      const mimeType = imageFile.type === 'image' ? `image/${imageFile.subtype}` : imageFile.type
-
-      // Step 1: Upload image to Shopify
-      console.log('🧠 Step 1: Uploading image to Shopify...')
-
-      const stagedUploadMutation = `
-      mutation stagedUploadsCreate($input: [StagedUploadInput!]!) {
-        stagedUploadsCreate(input: $input) {
-          stagedTargets {
-            url
-            resourceUrl
-            parameters { name value }
-          }
-          userErrors { field message }
-        }
-      }
-    `
-
-      const stagedInput = [
-        {
-          resource: 'IMAGE',
-          filename: imageFile.clientName,
-          mimeType,
-          fileSize: (imageFile.size || 0).toString(),
-          httpMethod: 'POST',
-        },
-      ]
-
-      const stagedResponse = await axios.post(
-        `https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/api/2024-07/graphql.json`,
-        { query: stagedUploadMutation, variables: { input: stagedInput } },
-        {
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Shopify-Access-Token': process.env.SHOPIFY_ACCESS_TOKEN!,
-          },
-        }
-      )
-
-      const stagedData = stagedResponse.data?.data?.stagedUploadsCreate
-      if (!stagedData || stagedData.userErrors?.length) {
-        throw new Error('Shopify staged upload failed')
-      }
-
-      const stagedTarget = stagedData.stagedTargets?.[0]
-      if (!stagedTarget) {
-        throw new Error('No stagedTargets returned from Shopify')
-      }
-
-      // Upload file
-      const uploadForm = new FormData()
-      for (const param of stagedTarget.parameters || []) {
-        uploadForm.append(param.name, param.value)
-      }
-      uploadForm.append('file', fs.createReadStream(filePath))
-
-      await axios.post(stagedTarget.url, uploadForm, {
-        headers: { ...uploadForm.getHeaders() },
-        maxContentLength: Infinity,
-        maxBodyLength: Infinity,
-      })
-
-      const uploadedImageUrl = stagedTarget.resourceUrl
-      console.log('🖼 Uploaded Image URL:', uploadedImageUrl)
+      const persistedImage = await this.persistTempImage(imageFile)
+      console.log('⏳ Deferred image upload scheduled')
 
       // Step 2: Create DRAFT ORDER without image_url in custom attributes
       console.log('🧠 Step 2: Creating Draft Order...')
@@ -149,8 +98,8 @@ export default class BookingController {
             country: parsedBody.shipping_country || '',
             zip: parsedBody.shipping_zip || '',
           },
-          // Store image URL in note (hidden from customer but accessible in API)
-          note: `CUSTOM_IMAGE_URL:${uploadedImageUrl}`,
+          // Mark as pending so we can update it once the delayed upload finishes
+          note: 'CUSTOM_IMAGE_PENDING',
           tags: ['custom-print-order'],
         },
       }
@@ -185,16 +134,184 @@ export default class BookingController {
       console.log('✅ Draft Order created successfully')
       console.log('🔗 Invoice URL:', checkoutUrl)
 
+      const draftOrderId = draftOrderData.draftOrder?.id
+      if (draftOrderId) {
+        this.scheduleImageUpload({
+          draftOrderId,
+          tempFilePath: persistedImage.tempFilePath,
+          mimeType: persistedImage.mimeType,
+          originalName: persistedImage.originalName,
+          fileSize: persistedImage.fileSize,
+          delayMs: 10_000,
+        })
+      } else {
+        await fsPromises.unlink(persistedImage.tempFilePath).catch(() => {})
+      }
+
       return response.created({
         code: 201,
         message: 'Draft order created successfully',
         checkoutUrl,
-        uploadedImageUrl,
-        draftOrderId: draftOrderData.draftOrder?.id,
+        draftOrderId,
+        imageUploadStatus: draftOrderId ? 'scheduled' : 'skipped',
       })
     } catch (error) {
       console.error('❌ Checkout error =>', error.message)
       return response.internalServerError({ error: error.message })
+    }
+  }
+
+  private async persistTempImage(imageFile: any) {
+    if (!imageFile.tmpPath) {
+      throw new Error('Unable to access image temporary path')
+    }
+
+    const tempDir = path.join(os.tmpdir(), 'night-map-deferred-images')
+    await fsPromises.mkdir(tempDir, { recursive: true })
+
+    const persistedFileName = `${Date.now()}-${randomUUID()}-${imageFile.clientName}`
+    const tempFilePath = path.join(tempDir, persistedFileName)
+    await fsPromises.copyFile(imageFile.tmpPath, tempFilePath)
+
+    const mimeType = imageFile.type === 'image' ? `image/${imageFile.subtype}` : imageFile.type
+    const persistedStats = await fsPromises.stat(tempFilePath)
+    const fileSize = imageFile.size || persistedStats.size || 0
+
+    return {
+      tempFilePath,
+      mimeType,
+      originalName: imageFile.clientName,
+      fileSize,
+    }
+  }
+
+  private scheduleImageUpload(payload: DeferredImageUploadPayload) {
+    const delayMs = payload.delayMs ?? 10_000
+    console.log(
+      `⏳ Scheduling image upload for draft order ${payload.draftOrderId} in ${delayMs}ms`
+    )
+
+    setTimeout(() => {
+      this.uploadImageAndAttachToDraftOrder(payload).catch((error: any) => {
+        console.error('❌ Deferred image upload failed', error.message)
+      })
+    }, delayMs)
+  }
+
+  private async uploadImageAndAttachToDraftOrder(payload: DeferredImageUploadPayload) {
+    const { draftOrderId, tempFilePath } = payload
+
+    try {
+      const uploadedImageUrl = await this.uploadImageToShopify(payload)
+      await this.updateDraftOrderNote(draftOrderId, uploadedImageUrl)
+      console.log(`✅ Deferred image upload complete for draft order ${draftOrderId}`)
+    } catch (error: any) {
+      console.error(`❌ Failed deferred upload for draft order ${draftOrderId}`, error.message)
+    } finally {
+      await fsPromises.unlink(tempFilePath).catch(() => {})
+    }
+  }
+
+  private async uploadImageToShopify({
+    tempFilePath,
+    mimeType,
+    originalName,
+    fileSize,
+  }: DeferredImageUploadPayload) {
+    console.log('🧠 Uploading deferred image to Shopify...')
+
+    const stagedUploadMutation = `
+      mutation stagedUploadsCreate($input: [StagedUploadInput!]!) {
+        stagedUploadsCreate(input: $input) {
+          stagedTargets {
+            url
+            resourceUrl
+            parameters { name value }
+          }
+          userErrors { field message }
+        }
+      }
+    `
+
+    const stagedInput = [
+      {
+        resource: 'IMAGE',
+        filename: originalName,
+        mimeType,
+        fileSize: fileSize.toString(),
+        httpMethod: 'POST',
+      },
+    ]
+
+    const stagedResponse = await axios.post(
+      `https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/api/2024-07/graphql.json`,
+      { query: stagedUploadMutation, variables: { input: stagedInput } },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Shopify-Access-Token': process.env.SHOPIFY_ACCESS_TOKEN!,
+        },
+      }
+    )
+
+    const stagedData = stagedResponse.data?.data?.stagedUploadsCreate
+    if (!stagedData || stagedData.userErrors?.length) {
+      throw new Error('Shopify staged upload failed')
+    }
+
+    const stagedTarget = stagedData.stagedTargets?.[0]
+    if (!stagedTarget) {
+      throw new Error('No stagedTargets returned from Shopify')
+    }
+
+    const uploadForm = new FormData()
+    for (const param of stagedTarget.parameters || []) {
+      uploadForm.append(param.name, param.value)
+    }
+    uploadForm.append('file', fs.createReadStream(tempFilePath))
+
+    await axios.post(stagedTarget.url, uploadForm, {
+      headers: { ...uploadForm.getHeaders() },
+      maxContentLength: Infinity,
+      maxBodyLength: Infinity,
+    })
+
+    return stagedTarget.resourceUrl as string
+  }
+
+  private async updateDraftOrderNote(draftOrderId: string, uploadedImageUrl: string) {
+    const draftOrderUpdateMutation = `
+      mutation draftOrderUpdate($id: ID!, $input: DraftOrderInput!) {
+        draftOrderUpdate(id: $id, input: $input) {
+          draftOrder { id }
+          userErrors { field message }
+        }
+      }
+    `
+
+    const updateResponse = await axios.post(
+      `https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/api/2024-07/graphql.json`,
+      {
+        query: draftOrderUpdateMutation,
+        variables: {
+          id: draftOrderId,
+          input: {
+            note: `CUSTOM_IMAGE_URL:${uploadedImageUrl}`,
+          },
+        },
+      },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Shopify-Access-Token': process.env.SHOPIFY_ACCESS_TOKEN!,
+        },
+      }
+    )
+
+    const updateData = updateResponse.data?.data?.draftOrderUpdate
+    if (!updateData || updateData.userErrors?.length) {
+      console.error('❌ Failed to update draft order note', updateData?.userErrors)
+      throw new Error('Draft order update failed')
     }
   }
 
