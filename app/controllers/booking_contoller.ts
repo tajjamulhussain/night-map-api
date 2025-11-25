@@ -22,84 +22,9 @@ export default class BookingController {
         return response.badRequest({ message: 'Missing or invalid line_items' })
       }
 
-      // Get uploaded image (optional)
-      const imageFile = request.file('image')
-      let uploadedImageUrl: string | null = null
-
-      if (imageFile) {
-        console.log(`🖼 Image File: ${imageFile.clientName}`)
-
-        const filePath = imageFile.tmpPath!
-        const mimeType = imageFile.type === 'image' ? `image/${imageFile.subtype}` : imageFile.type
-
-        // Step 1: Upload image to Shopify
-        console.log('🧠 Step 1: Uploading image to Shopify...')
-
-        const stagedUploadMutation = `
-      mutation stagedUploadsCreate($input: [StagedUploadInput!]!) {
-        stagedUploadsCreate(input: $input) {
-          stagedTargets {
-            url
-            resourceUrl
-            parameters { name value }
-          }
-          userErrors { field message }
-        }
-      }
-    `
-
-        const stagedInput = [
-          {
-            resource: 'IMAGE',
-            filename: imageFile.clientName,
-            mimeType,
-            fileSize: (imageFile.size || 0).toString(),
-            httpMethod: 'POST',
-          },
-        ]
-
-        const stagedResponse = await axios.post(
-          `https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/api/2024-07/graphql.json`,
-          { query: stagedUploadMutation, variables: { input: stagedInput } },
-          {
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Shopify-Access-Token': process.env.SHOPIFY_ACCESS_TOKEN!,
-            },
-          }
-        )
-
-        const stagedData = stagedResponse.data?.data?.stagedUploadsCreate
-        if (!stagedData || stagedData.userErrors?.length) {
-          throw new Error('Shopify staged upload failed')
-        }
-
-        const stagedTarget = stagedData.stagedTargets?.[0]
-        if (!stagedTarget) {
-          throw new Error('No stagedTargets returned from Shopify')
-        }
-
-        // Upload file
-        const uploadForm = new FormData()
-        for (const param of stagedTarget.parameters || []) {
-          uploadForm.append(param.name, param.value)
-        }
-        uploadForm.append('file', fs.createReadStream(filePath))
-
-        await axios.post(stagedTarget.url, uploadForm, {
-          headers: { ...uploadForm.getHeaders() },
-          maxContentLength: Infinity,
-          maxBodyLength: Infinity,
-        })
-
-        uploadedImageUrl = stagedTarget.resourceUrl
-        console.log('🖼 Uploaded Image URL:', uploadedImageUrl)
-      } else {
-        console.log('ℹ️ No image uploaded, skipping Shopify image upload step')
-      }
-
-      // Step 2: Create DRAFT ORDER without image_url in custom attributes
-      console.log('🧠 Step 2: Creating Draft Order...')
+      // Create DRAFT ORDER without image (fast response - image added later via /checkout/image)
+      // This allows checkout page to load immediately while custom image is generated in background
+      console.log('🧠 Creating Draft Order (without image for fast checkout)...')
 
       const draftOrderQuery = `
       mutation draftOrderCreate($input: DraftOrderInput!) {
@@ -151,8 +76,8 @@ export default class BookingController {
             country: parsedBody.shipping_country || '',
             zip: parsedBody.shipping_zip || '',
           },
-          // Store image URL in note (hidden from customer but accessible in API)
-          note: uploadedImageUrl ? `CUSTOM_IMAGE_URL:${uploadedImageUrl}` : '',
+          // Note will be updated when image is uploaded via separate endpoint
+          note: '',
           tags: ['custom-print-order'],
         },
       }
@@ -191,7 +116,6 @@ export default class BookingController {
         code: 201,
         message: 'Draft order created successfully',
         checkoutUrl,
-        uploadedImageUrl,
         draftOrderId: draftOrderData.draftOrder?.id,
       })
     } catch (error) {
@@ -530,6 +454,714 @@ export default class BookingController {
         error: error.message,
         orderId: shopifyOrder?.id,
       })
+    }
+  }
+
+  /**
+   * Attach image to an existing checkout URL (draft order)
+   * Use this after custom image generation is complete
+   * Can be called asynchronously - doesn't block checkout page
+   */
+  async attachCheckoutImage({ request, response }: HttpContext) {
+    try {
+      console.log('🖼️ Received request to attach checkout image')
+
+      const checkoutUrl = request.input('checkout_url') || request.input('checkoutUrl')
+      const draftOrderId = request.input('draft_order_id') || request.input('draftOrderId')
+
+      if (!checkoutUrl && !draftOrderId) {
+        return response.badRequest({
+          message: 'Either checkout_url or draft_order_id is required',
+        })
+      }
+
+      const imageFile = request.file('image')
+      if (!imageFile) {
+        return response.badRequest({ message: 'Image file is required' })
+      }
+
+      console.log('📤 Uploading image to Shopify...')
+      const uploadedImageUrl = await this.uploadImageToShopify(imageFile)
+      console.log('✅ Uploaded Image URL:', uploadedImageUrl)
+
+      // Find draft order by ID or invoice URL
+      let finalDraftOrderId: string
+      if (draftOrderId) {
+        // Use draftOrderId directly (more reliable)
+        finalDraftOrderId = draftOrderId.startsWith('gid://')
+          ? draftOrderId
+          : `gid://shopify/DraftOrder/${draftOrderId}`
+        console.log('🔍 Using provided draftOrderId:', finalDraftOrderId)
+      } else {
+        // Search by invoice URL
+        console.log('🔍 Searching for draft order by invoice URL...')
+        console.log('📍 Invoice URL:', checkoutUrl)
+        console.log(
+          '💡 Tip: Using draft_order_id is more reliable. Pass it from the checkout creation response.'
+        )
+
+        // Add small delay to ensure draft order is available in API
+        console.log('⏳ Waiting 1 second for draft order to be available in API...')
+        await new Promise((resolve) => setTimeout(resolve, 1000))
+
+        // Try GraphQL search first (faster and more reliable)
+        let draftOrderMeta = await this.findDraftOrderByInvoiceUrlGraphQL(checkoutUrl!)
+
+        // If GraphQL fails, try REST API
+        if (!draftOrderMeta) {
+          console.log('🔄 GraphQL search failed, trying REST API...')
+          draftOrderMeta = await this.findDraftOrderByInvoiceUrlREST(checkoutUrl!)
+        }
+
+        if (!draftOrderMeta) {
+          console.error('❌ Draft order not found for invoice URL:', checkoutUrl)
+          return response.notFound({
+            message: 'Draft order not found for provided checkout URL',
+            checkoutUrl: checkoutUrl,
+            suggestion:
+              'Try using draft_order_id instead (returned from /checkout endpoint). The draft order may have been converted to a paid order or deleted.',
+          })
+        }
+        finalDraftOrderId = draftOrderMeta.id
+        console.log('✅ Found draft order:', finalDraftOrderId)
+      }
+
+      // Fetch current draft order details
+      console.log('📥 Fetching draft order details...')
+      let draftOrderDetails
+      try {
+        draftOrderDetails = await this.fetchDraftOrderDetails(finalDraftOrderId)
+      } catch (error: any) {
+        console.error('❌ GraphQL fetch failed, trying REST API fallback...')
+        console.error('Error:', error.message)
+        // Try REST API as fallback
+        draftOrderDetails = await this.fetchDraftOrderDetailsREST(finalDraftOrderId)
+      }
+
+      // Update note with image URL
+      const updatedNote = this.mergeImageIntoNote(draftOrderDetails.note, uploadedImageUrl)
+
+      // Update line items with image URL
+      const updatedLineItems = draftOrderDetails.lineItems.map((item) =>
+        this.mergeImageIntoLineItem(item, uploadedImageUrl)
+      )
+
+      // Update draft order
+      console.log('💾 Updating draft order with image...')
+      await this.updateDraftOrderContent(finalDraftOrderId, {
+        note: updatedNote,
+        lineItems: updatedLineItems,
+      })
+
+      console.log('✅ Checkout image attached successfully')
+
+      return response.ok({
+        message: 'Checkout image attached successfully',
+        checkoutUrl: checkoutUrl || 'N/A',
+        draftOrderId: finalDraftOrderId,
+        imageUrl: uploadedImageUrl,
+      })
+    } catch (error: any) {
+      console.error('❌ attachCheckoutImage error =>', error.message)
+      return response.internalServerError({ error: error.message })
+    }
+  }
+
+  private async uploadImageToShopify(imageFile: any): Promise<string> {
+    const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
+    const accessToken = process.env.SHOPIFY_ACCESS_TOKEN
+
+    if (!storeDomain || !accessToken) {
+      throw new Error('Missing Shopify configuration')
+    }
+
+    const filePath = imageFile.tmpPath!
+    const mimeType = imageFile.type === 'image' ? `image/${imageFile.subtype}` : imageFile.type
+
+    const stagedUploadMutation = `
+      mutation stagedUploadsCreate($input: [StagedUploadInput!]!) {
+        stagedUploadsCreate(input: $input) {
+          stagedTargets {
+            url
+            resourceUrl
+            parameters { name value }
+          }
+          userErrors { field message }
+        }
+      }
+    `
+
+    const stagedInput = [
+      {
+        resource: 'IMAGE',
+        filename: imageFile.clientName,
+        mimeType,
+        fileSize: (imageFile.size || 0).toString(),
+        httpMethod: 'POST',
+      },
+    ]
+
+    const stagedResponse = await axios.post(
+      `https://${storeDomain}/admin/api/2024-07/graphql.json`,
+      { query: stagedUploadMutation, variables: { input: stagedInput } },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Shopify-Access-Token': accessToken,
+        },
+      }
+    )
+
+    const stagedData = stagedResponse.data?.data?.stagedUploadsCreate
+    if (!stagedData || stagedData.userErrors?.length) {
+      throw new Error('Shopify staged upload failed')
+    }
+
+    const stagedTarget = stagedData.stagedTargets?.[0]
+    if (!stagedTarget) {
+      throw new Error('No stagedTargets returned from Shopify')
+    }
+
+    const uploadForm = new FormData()
+    for (const param of stagedTarget.parameters || []) {
+      uploadForm.append(param.name, param.value)
+    }
+    uploadForm.append('file', fs.createReadStream(filePath))
+
+    await axios.post(stagedTarget.url, uploadForm, {
+      headers: { ...uploadForm.getHeaders() },
+      maxContentLength: Infinity,
+      maxBodyLength: Infinity,
+    })
+
+    return stagedTarget.resourceUrl
+  }
+
+  private async findDraftOrderByInvoiceUrlGraphQL(
+    invoiceUrl: string
+  ): Promise<{ id: string; note: string } | null> {
+    const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
+    const accessToken = process.env.SHOPIFY_ACCESS_TOKEN
+
+    if (!storeDomain || !accessToken) {
+      return null
+    }
+
+    // Extract invoice token
+    const extractInvoiceToken = (url: string): string | null => {
+      if (!url) return null
+      const match = url.match(/\/invoices\/([a-f0-9]+)/i)
+      return match ? match[1] : null
+    }
+
+    const invoiceToken = extractInvoiceToken(invoiceUrl)
+    const normalizeUrl = (url: string) => {
+      if (!url) return ''
+      return url.trim().replace(/\/+$/, '').split('?')[0].toLowerCase()
+    }
+
+    const normalizedInvoiceUrl = normalizeUrl(invoiceUrl)
+
+    // Query draft orders using GraphQL
+    const query = `
+      query draftOrders($first: Int!, $after: String) {
+        draftOrders(first: $first, after: $after) {
+          edges {
+            node {
+              id
+              invoiceUrl
+              note
+            }
+          }
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+        }
+      }
+    `
+
+    let hasNextPage = true
+    let cursor: string | null = null
+    let totalChecked = 0
+
+    while (hasNextPage) {
+      try {
+        const graphqlResponse: any = await axios.post(
+          `https://${storeDomain}/admin/api/2024-07/graphql.json`,
+          {
+            query,
+            variables: { first: 50, after: cursor },
+          },
+          {
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Shopify-Access-Token': accessToken,
+            },
+          }
+        )
+
+        const draftOrders = graphqlResponse.data?.data?.draftOrders?.edges || []
+        totalChecked += draftOrders.length
+        console.log(
+          `📋 GraphQL: Checking ${draftOrders.length} draft orders (total: ${totalChecked})...`
+        )
+
+        for (const edge of draftOrders) {
+          const order = edge.node
+          if (!order.invoiceUrl) continue
+
+          const normalizedOrderUrl = normalizeUrl(order.invoiceUrl)
+
+          // Try multiple matching strategies
+          if (
+            normalizedOrderUrl === normalizedInvoiceUrl ||
+            order.invoiceUrl === invoiceUrl ||
+            (invoiceToken && order.invoiceUrl.includes(invoiceToken))
+          ) {
+            console.log(`✅ Found draft order via GraphQL: ${order.id}`)
+            return {
+              id: order.id,
+              note: order.note || '',
+            }
+          }
+        }
+
+        hasNextPage = graphqlResponse.data?.data?.draftOrders?.pageInfo?.hasNextPage || false
+        cursor = graphqlResponse.data?.data?.draftOrders?.pageInfo?.endCursor || null
+      } catch (error: any) {
+        console.error(`❌ GraphQL query error: ${error.message}`)
+        return null
+      }
+    }
+
+    console.log(`❌ GraphQL: Searched ${totalChecked} draft orders, no match found`)
+    return null
+  }
+
+  private async findDraftOrderByInvoiceUrlREST(
+    invoiceUrl: string
+  ): Promise<{ id: string; note: string } | null> {
+    const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
+    const accessToken = process.env.SHOPIFY_ACCESS_TOKEN
+
+    if (!storeDomain || !accessToken) {
+      throw new Error('Missing Shopify configuration')
+    }
+
+    // Extract invoice token from URL
+    const extractInvoiceToken = (url: string): string | null => {
+      if (!url) return null
+      const match = url.match(/\/invoices\/([a-f0-9]+)/i)
+      return match ? match[1] : null
+    }
+
+    const invoiceToken = extractInvoiceToken(invoiceUrl)
+    console.log(`🔎 REST API: Searching for invoice URL: ${invoiceUrl}`)
+    if (invoiceToken) {
+      console.log(`🔑 Extracted invoice token: ${invoiceToken}`)
+    }
+
+    // Normalize URLs for comparison
+    const normalizeUrl = (url: string) => {
+      if (!url) return ''
+      return url.trim().replace(/\/+$/, '').split('?')[0].toLowerCase()
+    }
+
+    const normalizedInvoiceUrl = normalizeUrl(invoiceUrl)
+
+    // Try without status filter (status=any might filter out recent orders)
+    let nextUrl: string | null =
+      `https://${storeDomain}/admin/api/2024-07/draft_orders.json?limit=250&fields=id,invoice_url,note&status=open`
+    const visited = new Set<string>()
+    let totalChecked = 0
+    let pageCount = 0
+
+    while (nextUrl) {
+      pageCount++
+      visited.add(nextUrl)
+
+      try {
+        const draftOrderResponse = await axios.get(nextUrl, {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Shopify-Access-Token': accessToken,
+          },
+        })
+
+        const draftOrders = draftOrderResponse.data?.draft_orders || []
+        totalChecked += draftOrders.length
+        console.log(
+          `📋 REST Page ${pageCount}: Checking ${draftOrders.length} draft orders (total: ${totalChecked})...`
+        )
+
+        // Try multiple matching strategies
+        const match = draftOrders.find((order: any) => {
+          if (!order.invoice_url) return false
+
+          const normalizedOrderUrl = normalizeUrl(order.invoice_url)
+
+          // Strategy 1: Exact normalized match
+          if (normalizedOrderUrl === normalizedInvoiceUrl) {
+            console.log(`✅ Match found (exact): Order ID ${order.id}`)
+            return true
+          }
+
+          // Strategy 2: Exact match (case-sensitive)
+          if (order.invoice_url === invoiceUrl) {
+            console.log(`✅ Match found (exact case-sensitive): Order ID ${order.id}`)
+            return true
+          }
+
+          // Strategy 3: Match by invoice token if we extracted one
+          if (invoiceToken) {
+            const orderToken = extractInvoiceToken(order.invoice_url)
+            if (orderToken && orderToken.toLowerCase() === invoiceToken.toLowerCase()) {
+              console.log(`✅ Match found (token): Order ID ${order.id}`)
+              return true
+            }
+          }
+
+          // Strategy 4: Check if invoice URL contains the token
+          if (invoiceToken && order.invoice_url.includes(invoiceToken)) {
+            console.log(`✅ Match found (contains token): Order ID ${order.id}`)
+            return true
+          }
+
+          return false
+        })
+
+        if (match) {
+          console.log(
+            `✅ Found draft order match: ID ${match.id}, Invoice URL: ${match.invoice_url}`
+          )
+          return {
+            id: `gid://shopify/DraftOrder/${match.id}`,
+            note: match.note || '',
+          }
+        }
+
+        // Check for pagination
+        const linkHeader = draftOrderResponse.headers?.link || draftOrderResponse.headers?.Link
+        const possibleNext = this.extractNextLink(linkHeader)
+
+        if (possibleNext && !visited.has(possibleNext)) {
+          nextUrl = possibleNext
+        } else {
+          nextUrl = null
+        }
+      } catch (error: any) {
+        console.error(`❌ Error fetching draft orders page: ${error.message}`)
+        if (error.response?.status === 429) {
+          console.log('⏳ Rate limited, waiting 2 seconds...')
+          await new Promise((resolve) => setTimeout(resolve, 2000))
+          continue
+        }
+        throw error
+      }
+    }
+
+    console.log(
+      `❌ REST API: Searched ${totalChecked} draft orders across ${pageCount} pages but no match found`
+    )
+    console.log(`   Looking for: ${invoiceUrl}`)
+    if (invoiceToken) {
+      console.log(`   Invoice token: ${invoiceToken}`)
+    }
+    console.log(`💡 Tip: Make sure the draft order hasn't been converted to a paid order`)
+    return null
+  }
+
+  private async fetchDraftOrderDetails(draftOrderId: string): Promise<{
+    note: string
+    lineItems: Array<{
+      id: string
+      quantity: number
+      customAttributes: Array<{ key: string; value: string }>
+    }>
+  }> {
+    const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
+    const accessToken = process.env.SHOPIFY_ACCESS_TOKEN
+
+    if (!storeDomain || !accessToken) {
+      throw new Error('Missing Shopify configuration')
+    }
+
+    const query = `
+      query draftOrder($id: ID!) {
+        draftOrder(id: $id) {
+          customAttributes { key value }
+          lineItems(first: 50) {
+            edges {
+              node {
+                id
+                quantity
+                customAttributes { key value }
+              }
+            }
+          }
+        }
+      }
+    `
+
+    console.log(`🔍 Fetching draft order details for: ${draftOrderId}`)
+
+    const response = await axios.post(
+      `https://${storeDomain}/admin/api/2024-07/graphql.json`,
+      { query, variables: { id: draftOrderId } },
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Shopify-Access-Token': accessToken,
+        },
+      }
+    )
+
+    // Check for GraphQL errors
+    if (response.data?.errors) {
+      console.error('❌ GraphQL errors:', JSON.stringify(response.data.errors, null, 2))
+      throw new Error(`GraphQL error: ${JSON.stringify(response.data.errors)}`)
+    }
+
+    const draftOrder = response.data?.data?.draftOrder
+    if (!draftOrder) {
+      console.error('❌ Draft order not found in response:', JSON.stringify(response.data, null, 2))
+      throw new Error(
+        `Unable to fetch draft order details. Response: ${JSON.stringify(response.data?.data || response.data)}`
+      )
+    }
+
+    console.log(`✅ Draft order details fetched successfully`)
+
+    const lineItems =
+      draftOrder.lineItems?.edges?.map((edge: any) => ({
+        id: edge.node.id,
+        quantity: edge.node.quantity,
+        customAttributes: edge.node.customAttributes || [],
+      })) || []
+
+    // Extract note from customAttributes if available, otherwise use empty string
+    const noteAttribute = draftOrder.customAttributes?.find(
+      (attr: any) => attr.key === 'note' || attr.key === 'CUSTOM_IMAGE_URL'
+    )
+    const note = noteAttribute?.value || ''
+
+    return {
+      note,
+      lineItems,
+    }
+  }
+
+  private async fetchDraftOrderDetailsREST(draftOrderId: string): Promise<{
+    note: string
+    lineItems: Array<{
+      id: string
+      quantity: number
+      customAttributes: Array<{ key: string; value: string }>
+    }>
+  }> {
+    const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
+    const accessToken = process.env.SHOPIFY_ACCESS_TOKEN
+
+    if (!storeDomain || !accessToken) {
+      throw new Error('Missing Shopify configuration')
+    }
+
+    // Extract numeric ID from GID format
+    const numericId = draftOrderId.replace('gid://shopify/DraftOrder/', '')
+    console.log(`🔍 Fetching draft order via REST API: ${numericId}`)
+
+    const response = await axios.get(
+      `https://${storeDomain}/admin/api/2024-07/draft_orders/${numericId}.json`,
+      {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Shopify-Access-Token': accessToken,
+        },
+      }
+    )
+
+    const draftOrder = response.data?.draft_order
+    if (!draftOrder) {
+      throw new Error('Unable to fetch draft order details via REST API')
+    }
+
+    console.log(`✅ Draft order details fetched via REST API`)
+
+    // Convert REST API format to match GraphQL format
+    const lineItems =
+      draftOrder.line_items?.map((item: any, index: number) => ({
+        id: item.id || `gid://shopify/DraftOrderLineItem/${item.id || index}`,
+        quantity: item.quantity || 1,
+        customAttributes:
+          item.properties?.map((prop: any) => ({
+            key: prop.name || '',
+            value: prop.value || '',
+          })) || [],
+      })) || []
+
+    return {
+      note: draftOrder.note || '',
+      lineItems,
+    }
+  }
+
+  private extractNextLink(linkHeader?: string): string | null {
+    if (!linkHeader) {
+      return null
+    }
+
+    const nextPart = linkHeader
+      .split(',')
+      .map((part) => part.trim())
+      .find((part) => part.includes('rel="next"'))
+
+    if (!nextPart) {
+      return null
+    }
+
+    const urlMatch = nextPart.match(/<([^>]+)>/)
+    return urlMatch?.[1] || null
+  }
+
+  private mergeImageIntoNote(note: string, imageUrl: string): string {
+    const sanitizedNote = (note || '').replace(/CUSTOM_IMAGE_URL:https?:\/\/\S+/g, '').trim()
+    const imageMarker = `CUSTOM_IMAGE_URL:${imageUrl}`
+    return sanitizedNote ? `${sanitizedNote}\n${imageMarker}` : imageMarker
+  }
+
+  private mergeImageIntoLineItem(
+    lineItem: {
+      id: string
+      quantity: number
+      customAttributes: Array<{ key: string; value: string }>
+    },
+    imageUrl: string
+  ) {
+    const filteredAttributes = (lineItem.customAttributes || []).filter(
+      (attr) => attr?.key?.toLowerCase() !== 'image_url'
+    )
+
+    return {
+      id: lineItem.id,
+      quantity: lineItem.quantity,
+      customAttributes: [...filteredAttributes, { key: 'image_url', value: imageUrl }],
+    }
+  }
+
+  private async updateDraftOrderContent(
+    draftOrderId: string,
+    payload: { note?: string; lineItems?: any[] }
+  ) {
+    const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
+    const accessToken = process.env.SHOPIFY_ACCESS_TOKEN
+
+    if (!storeDomain || !accessToken) {
+      throw new Error('Missing Shopify configuration')
+    }
+
+    console.log(`💾 Updating draft order: ${draftOrderId}`)
+    console.log(`   Line items to update: ${payload.lineItems?.length || 0}`)
+
+    const numericId = draftOrderId.replace('gid://shopify/DraftOrder/', '')
+
+    // Update line items using REST API (GraphQL doesn't support updating by line item ID)
+    if (payload.lineItems && payload.lineItems.length > 0) {
+      console.log(`📤 Updating line items via REST API for draft order: ${numericId}`)
+
+      // Fetch current draft order to get line items with variant IDs
+      const currentDraftOrder = await axios.get(
+        `https://${storeDomain}/admin/api/2024-07/draft_orders/${numericId}.json`,
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Shopify-Access-Token': accessToken,
+          },
+        }
+      )
+
+      const currentLineItems = currentDraftOrder.data?.draft_order?.line_items || []
+
+      // Map updated line items with their variant IDs
+      const updatedLineItems = currentLineItems.map((currentItem: any) => {
+        // Find matching updated item by extracting numeric ID from GraphQL ID
+        const currentItemId = String(currentItem.id)
+        const updatedItem = payload.lineItems?.find((item: any) => {
+          const itemNumericId = item.id?.replace('gid://shopify/DraftOrderLineItem/', '')
+          return itemNumericId === currentItemId
+        })
+
+        if (updatedItem) {
+          // Convert customAttributes to properties format for REST API
+          const properties = (updatedItem.customAttributes || []).map((attr: any) => ({
+            name: attr.key,
+            value: attr.value,
+          }))
+
+          return {
+            id: currentItem.id,
+            variant_id: currentItem.variant_id,
+            quantity: updatedItem.quantity || currentItem.quantity,
+            properties: properties,
+          }
+        }
+
+        // Keep existing item if no update found
+        return {
+          id: currentItem.id,
+          variant_id: currentItem.variant_id,
+          quantity: currentItem.quantity,
+          properties: currentItem.properties || [],
+        }
+      })
+
+      // Update draft order with modified line items
+      const updatePayload: any = {
+        draft_order: {
+          line_items: updatedLineItems,
+        },
+      }
+
+      // Include note if provided
+      if (payload.note !== undefined) {
+        updatePayload.draft_order.note = payload.note
+      }
+
+      const response = await axios.put(
+        `https://${storeDomain}/admin/api/2024-07/draft_orders/${numericId}.json`,
+        updatePayload,
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Shopify-Access-Token': accessToken,
+          },
+        }
+      )
+
+      if (response.data?.draft_order) {
+        console.log(`✅ Draft order line items updated successfully via REST API`)
+      } else {
+        throw new Error('Failed to update draft order via REST API')
+      }
+    } else if (payload.note !== undefined) {
+      // Only update note if no line items to update
+      console.log(`📝 Updating note via REST API for draft order: ${numericId}`)
+
+      await axios.put(
+        `https://${storeDomain}/admin/api/2024-07/draft_orders/${numericId}.json`,
+        {
+          draft_order: {
+            note: payload.note,
+          },
+        },
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Shopify-Access-Token': accessToken,
+          },
+        }
+      )
+      console.log(`✅ Draft order note updated successfully`)
     }
   }
 }

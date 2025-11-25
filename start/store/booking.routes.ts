@@ -7,6 +7,7 @@ router
     // router.post('/booking', [BookingController, 'orderCreate'])
     router.post('webhooks/order-paid', [BookingController, 'shopifyOrderPaid'])
     router.post('/checkout', [BookingController, 'orderCheckout'])
+    router.post('/checkout/image', [BookingController, 'attachCheckoutImage'])
     // router.post('/upload', [BookingController, 'uploadImage'])
 
     // router.get('/booking', [BookingController, 'index'])
