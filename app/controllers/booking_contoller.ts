@@ -124,6 +124,51 @@ export default class BookingController {
     }
   }
 
+  /**
+   * Handle order update webhook - fires when order is created/updated
+   * This is called earlier than order-paid, so we can copy note immediately
+   */
+  async shopifyOrderUpdate({ request, response }: HttpContext) {
+    let shopifyOrder: any
+
+    try {
+      shopifyOrder = request.body()
+      console.log('📦 Shopify order update received:', shopifyOrder?.id)
+
+      // Validate webhook payload
+      if (!shopifyOrder || !shopifyOrder.id) {
+        console.error('❌ Invalid Shopify order payload')
+        return response.badRequest({ message: 'Invalid order payload' })
+      }
+
+      // Copy note from draft order to order (runs when order is created)
+      console.log('📝 Order update: Checking and copying draft order note...')
+      try {
+        const draftOrderNote = await this.getDraftOrderNoteFromOrder(shopifyOrder.id)
+        if (draftOrderNote && draftOrderNote.trim() !== '') {
+          const currentNote = shopifyOrder.note || ''
+          if (currentNote.trim() !== draftOrderNote.trim()) {
+            console.log('📝 Copying draft order note to order (from order update webhook)...')
+            await this.updateOrderNote(shopifyOrder.id, draftOrderNote)
+            console.log('✅ Note copied successfully from order update webhook')
+          } else {
+            console.log('✅ Order note already matches draft order note')
+          }
+        } else {
+          console.log('⚠️ No draft order note found in order update webhook')
+        }
+      } catch (error: any) {
+        console.warn(`⚠️ Failed to copy note in order update webhook: ${error.message}`)
+        // Don't fail the webhook - order-paid will try again
+      }
+
+      return response.ok({ message: 'Order update processed', orderId: shopifyOrder.id })
+    } catch (error: any) {
+      console.error('❌ Order update webhook error:', error.message)
+      return response.internalServerError({ error: error.message })
+    }
+  }
+
   async shopifyOrderPaid({ request, response }: HttpContext) {
     let shopifyOrder: any
 
@@ -135,6 +180,87 @@ export default class BookingController {
       if (!shopifyOrder || !shopifyOrder.id) {
         console.error('❌ Invalid Shopify order payload')
         return response.badRequest({ message: 'Invalid order payload' })
+      }
+
+      // ALWAYS try to copy note from draft order (even if order has a note, draft order might have updated note)
+      console.log('📝 Checking and copying draft order note to final order...')
+      try {
+        const draftOrderNote = await this.getDraftOrderNoteFromOrder(shopifyOrder.id)
+        if (draftOrderNote && draftOrderNote.trim() !== '') {
+          console.log('✅ Found draft order note')
+          console.log('📋 Note content:', draftOrderNote)
+
+          // Check if order note is different or missing
+          const currentNote = shopifyOrder.note || ''
+          if (currentNote.trim() !== draftOrderNote.trim()) {
+            console.log('📝 Order note differs from draft order note, updating...')
+
+            // Try to update order note with retry logic
+            let updateSuccess = false
+            let retries = 5 // Increased retries
+
+            while (retries > 0 && !updateSuccess) {
+              try {
+                await this.updateOrderNote(shopifyOrder.id, draftOrderNote)
+                shopifyOrder.note = draftOrderNote
+                updateSuccess = true
+                console.log('✅ Draft order note copied to final order successfully')
+              } catch (updateError: any) {
+                retries--
+                const waitTime = (6 - retries) * 1000 // Exponential backoff: 1s, 2s, 3s, 4s, 5s
+                if (retries > 0) {
+                  console.warn(
+                    `⚠️ Failed to update order note, retrying in ${waitTime}ms... (${retries} attempts left)`
+                  )
+                  console.warn(`Error: ${updateError.message}`)
+                  if (updateError.response) {
+                    console.warn(`Response status: ${updateError.response.status}`)
+                    console.warn(`Response data:`, JSON.stringify(updateError.response.data))
+                  }
+                  // Wait before retry with exponential backoff
+                  await new Promise((resolve) => setTimeout(resolve, waitTime))
+                } else {
+                  console.error(
+                    `❌ Failed to update order note after all retries: ${updateError.message}`
+                  )
+                  if (updateError.response) {
+                    console.error(`Response status: ${updateError.response.status}`)
+                    console.error(`Response data:`, JSON.stringify(updateError.response.data))
+                  }
+                  // Still set the note in memory so webhook can use it
+                  shopifyOrder.note = draftOrderNote
+                  console.log('⚠️ Note set in memory but may not be saved to order')
+                }
+              }
+            }
+          } else {
+            console.log('✅ Order note already matches draft order note')
+          }
+        } else {
+          if (shopifyOrder.note) {
+            console.log(
+              '📝 Order has note but no draft order note found:',
+              shopifyOrder.note.substring(0, 100)
+            )
+          } else {
+            console.warn('⚠️ No draft order note found and order has no note')
+          }
+        }
+      } catch (error: any) {
+        console.error(`❌ Failed to copy draft order note: ${error.message}`)
+        console.error('Stack:', error.stack)
+        // Continue processing - note might not be critical
+      }
+
+      // Log order note (transferred from draft order or copied)
+      if (shopifyOrder.note) {
+        console.log('📝 Order note (from draft order):', shopifyOrder.note.substring(0, 200))
+        const imageUrlMatch = shopifyOrder.note.match(/CUSTOM_IMAGE_URL:(https?:\/\/[^\s]+)/)
+        if (imageUrlMatch) {
+          console.log('✅ Image URL found in order note:', imageUrlMatch[1])
+        }
+      } else {
+        console.warn('⚠️ No note found in order - draft order note may not have been transferred')
       }
 
       // Only process paid orders
@@ -538,19 +664,17 @@ export default class BookingController {
         draftOrderDetails = await this.fetchDraftOrderDetailsREST(finalDraftOrderId)
       }
 
-      // Update note with image URL
+      // Update note with image URL (hidden from customer, used by webhook)
       const updatedNote = this.mergeImageIntoNote(draftOrderDetails.note, uploadedImageUrl)
 
-      // Update line items with image URL
-      const updatedLineItems = draftOrderDetails.lineItems.map((item) =>
-        this.mergeImageIntoLineItem(item, uploadedImageUrl)
-      )
+      // Don't add image_url to line item properties (to keep it hidden on checkout page)
+      // The image URL is stored in the note and will be read by the webhook when order is paid
+      console.log('💾 Updating draft order note with image URL (hidden from checkout)...')
 
-      // Update draft order
-      console.log('💾 Updating draft order with image...')
+      // Update draft order - only update note, not line items
       await this.updateDraftOrderContent(finalDraftOrderId, {
         note: updatedNote,
-        lineItems: updatedLineItems,
+        // Don't update lineItems - keep image URL hidden from checkout page
       })
 
       console.log('✅ Checkout image attached successfully')
@@ -872,6 +996,344 @@ export default class BookingController {
     return null
   }
 
+  private async getDraftOrderNoteFromOrder(orderId: number): Promise<string | null> {
+    const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
+    const accessToken = process.env.SHOPIFY_ACCESS_TOKEN
+
+    if (!storeDomain || !accessToken) {
+      throw new Error('Missing Shopify configuration')
+    }
+
+    try {
+      // Get order details to find draft order
+      const orderResponse = await axios.get(
+        `https://${storeDomain}/admin/api/2024-07/orders/${orderId}.json?fields=id,name,note,email,customer`,
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Shopify-Access-Token': accessToken,
+          },
+        }
+      )
+
+      const order = orderResponse.data?.order
+      if (!order) {
+        return null
+      }
+
+      console.log(`🔍 Searching for draft order for order ${orderId} (${order.name})...`)
+
+      // Strategy 1: Search by order_id (most reliable if set)
+      let draftOrderNote = await this.findDraftOrderByOrderId(orderId, storeDomain, accessToken)
+      if (draftOrderNote) {
+        return draftOrderNote
+      }
+
+      // Strategy 2: Search by order name (draft orders often have similar names)
+      if (order.name) {
+        console.log(`🔍 Strategy 2: Searching by order name: ${order.name}`)
+        draftOrderNote = await this.findDraftOrderByName(order.name, storeDomain, accessToken)
+        if (draftOrderNote) {
+          return draftOrderNote
+        }
+      }
+
+      // Strategy 3: Search by customer email (if available)
+      const customerEmail = order.email || order.customer?.email
+      if (customerEmail) {
+        console.log(`🔍 Strategy 3: Searching by customer email: ${customerEmail}`)
+        draftOrderNote = await this.findDraftOrderByEmail(customerEmail, storeDomain, accessToken)
+        if (draftOrderNote) {
+          return draftOrderNote
+        }
+      }
+
+      // Strategy 4: Search recently completed draft orders (within last hour)
+      console.log(`🔍 Strategy 4: Searching recently completed draft orders...`)
+      draftOrderNote = await this.findRecentCompletedDraftOrder(storeDomain, accessToken)
+      if (draftOrderNote) {
+        return draftOrderNote
+      }
+
+      console.warn(`⚠️ No draft order found for order ${orderId} using any strategy`)
+      return null
+    } catch (error: any) {
+      console.error(`❌ Error fetching draft order note: ${error.message}`)
+      return null
+    }
+  }
+
+  private async findDraftOrderByOrderId(
+    orderId: number,
+    storeDomain: string,
+    accessToken: string
+  ): Promise<string | null> {
+    let nextUrl: string | null =
+      `https://${storeDomain}/admin/api/2024-07/draft_orders.json?limit=250&fields=id,name,note,order_id`
+    const visited = new Set<string>()
+
+    while (nextUrl) {
+      visited.add(nextUrl)
+      const draftOrderResponse = await axios.get(nextUrl, {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Shopify-Access-Token': accessToken,
+        },
+      })
+
+      const draftOrders = draftOrderResponse.data?.draft_orders || []
+      const matchingDraftOrder = draftOrders.find((draft: any) => draft.order_id === orderId)
+
+      if (matchingDraftOrder && matchingDraftOrder.note) {
+        console.log(`✅ Found draft order by order_id (ID: ${matchingDraftOrder.id})`)
+        return matchingDraftOrder.note
+      }
+
+      const linkHeader = draftOrderResponse.headers?.link || draftOrderResponse.headers?.Link
+      const possibleNext = this.extractNextLink(linkHeader)
+
+      if (possibleNext && !visited.has(possibleNext)) {
+        nextUrl = possibleNext
+      } else {
+        nextUrl = null
+      }
+    }
+
+    return null
+  }
+
+  private async findDraftOrderByName(
+    orderName: string,
+    storeDomain: string,
+    accessToken: string
+  ): Promise<string | null> {
+    let nextUrl: string | null =
+      `https://${storeDomain}/admin/api/2024-07/draft_orders.json?limit=250&fields=id,name,note,status`
+    const visited = new Set<string>()
+
+    while (nextUrl) {
+      visited.add(nextUrl)
+      const draftOrderResponse = await axios.get(nextUrl, {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Shopify-Access-Token': accessToken,
+        },
+      })
+
+      const draftOrders = draftOrderResponse.data?.draft_orders || []
+      // Look for draft orders with similar name or completed status
+      const matchingDraftOrder = draftOrders.find(
+        (draft: any) =>
+          draft.name === orderName ||
+          draft.name?.includes(orderName) ||
+          (draft.status === 'completed' && draft.note)
+      )
+
+      if (matchingDraftOrder && matchingDraftOrder.note) {
+        console.log(`✅ Found draft order by name (ID: ${matchingDraftOrder.id})`)
+        return matchingDraftOrder.note
+      }
+
+      const linkHeader = draftOrderResponse.headers?.link || draftOrderResponse.headers?.Link
+      const possibleNext = this.extractNextLink(linkHeader)
+
+      if (possibleNext && !visited.has(possibleNext)) {
+        nextUrl = possibleNext
+      } else {
+        nextUrl = null
+      }
+    }
+
+    return null
+  }
+
+  private async findDraftOrderByEmail(
+    email: string,
+    storeDomain: string,
+    accessToken: string
+  ): Promise<string | null> {
+    let nextUrl: string | null =
+      `https://${storeDomain}/admin/api/2024-07/draft_orders.json?limit=250&fields=id,email,note,status`
+    const visited = new Set<string>()
+
+    while (nextUrl) {
+      visited.add(nextUrl)
+      const draftOrderResponse = await axios.get(nextUrl, {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Shopify-Access-Token': accessToken,
+        },
+      })
+
+      const draftOrders = draftOrderResponse.data?.draft_orders || []
+      const matchingDraftOrder = draftOrders.find(
+        (draft: any) => draft.email === email && draft.note && draft.status === 'completed'
+      )
+
+      if (matchingDraftOrder && matchingDraftOrder.note) {
+        console.log(`✅ Found draft order by email (ID: ${matchingDraftOrder.id})`)
+        return matchingDraftOrder.note
+      }
+
+      const linkHeader = draftOrderResponse.headers?.link || draftOrderResponse.headers?.Link
+      const possibleNext = this.extractNextLink(linkHeader)
+
+      if (possibleNext && !visited.has(possibleNext)) {
+        nextUrl = possibleNext
+      } else {
+        nextUrl = null
+      }
+    }
+
+    return null
+  }
+
+  private async findRecentCompletedDraftOrder(
+    storeDomain: string,
+    accessToken: string
+  ): Promise<string | null> {
+    // Search for recently completed draft orders (within last hour)
+    const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString()
+    let nextUrl: string | null =
+      `https://${storeDomain}/admin/api/2024-07/draft_orders.json?limit=250&status=completed&fields=id,name,note,updated_at,order_id&updated_at_min=${oneHourAgo}`
+    const visited = new Set<string>()
+
+    while (nextUrl) {
+      visited.add(nextUrl)
+      const draftOrderResponse = await axios.get(nextUrl, {
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Shopify-Access-Token': accessToken,
+        },
+      })
+
+      const draftOrders = draftOrderResponse.data?.draft_orders || []
+      // Look for completed draft orders with notes, sorted by most recent
+      const matchingDraftOrder = draftOrders
+        .filter((draft: any) => draft.note && draft.status === 'completed')
+        .sort((a: any, b: any) => {
+          const dateA = new Date(a.updated_at || 0).getTime()
+          const dateB = new Date(b.updated_at || 0).getTime()
+          return dateB - dateA
+        })[0]
+
+      if (matchingDraftOrder && matchingDraftOrder.note) {
+        console.log(
+          `✅ Found recent completed draft order (ID: ${matchingDraftOrder.id}, updated: ${matchingDraftOrder.updated_at})`
+        )
+        return matchingDraftOrder.note
+      }
+
+      const linkHeader = draftOrderResponse.headers?.link || draftOrderResponse.headers?.Link
+      const possibleNext = this.extractNextLink(linkHeader)
+
+      if (possibleNext && !visited.has(possibleNext)) {
+        nextUrl = possibleNext
+      } else {
+        nextUrl = null
+      }
+    }
+
+    return null
+  }
+
+  private async updateOrderNote(orderId: number, note: string): Promise<void> {
+    const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
+    const accessToken = process.env.SHOPIFY_ACCESS_TOKEN
+
+    if (!storeDomain || !accessToken) {
+      throw new Error('Missing Shopify configuration')
+    }
+
+    console.log(`📝 Updating order ${orderId} with note from draft order...`)
+    console.log(`📋 Note length: ${note.length} characters`)
+
+    // Try REST API first
+    try {
+      const response = await axios.put(
+        `https://${storeDomain}/admin/api/2024-07/orders/${orderId}.json`,
+        {
+          order: {
+            id: orderId,
+            note: note,
+          },
+        },
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Shopify-Access-Token': accessToken,
+          },
+        }
+      )
+
+      if (response.data?.order?.note) {
+        console.log(`✅ Order note updated successfully via REST API`)
+        console.log(`📋 Updated note: ${response.data.order.note.substring(0, 100)}...`)
+        return
+      } else {
+        throw new Error('No note returned in response')
+      }
+    } catch (restError: any) {
+      console.warn(`⚠️ REST API update failed: ${restError.message}`)
+      console.log(`🔄 Trying GraphQL as fallback...`)
+
+      // Try GraphQL as fallback
+      try {
+        const mutation = `
+          mutation orderUpdate($input: OrderInput!) {
+            orderUpdate(input: $input) {
+              order { id note }
+              userErrors { field message }
+            }
+          }
+        `
+
+        const response = await axios.post(
+          `https://${storeDomain}/admin/api/2024-07/graphql.json`,
+          {
+            query: mutation,
+            variables: {
+              input: {
+                id: `gid://shopify/Order/${orderId}`,
+                note: note,
+              },
+            },
+          },
+          {
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Shopify-Access-Token': accessToken,
+            },
+          }
+        )
+
+        if (response.data?.errors) {
+          throw new Error(`GraphQL errors: ${JSON.stringify(response.data.errors)}`)
+        }
+
+        const updateResult = response.data?.data?.orderUpdate
+        if (updateResult?.userErrors && updateResult.userErrors.length > 0) {
+          throw new Error(
+            `GraphQL userErrors: ${updateResult.userErrors.map((e: any) => e.message).join(', ')}`
+          )
+        }
+
+        if (updateResult?.order?.note) {
+          console.log(`✅ Order note updated successfully via GraphQL`)
+          console.log(`📋 Updated note: ${updateResult.order.note.substring(0, 100)}...`)
+          return
+        } else {
+          throw new Error('No note returned in GraphQL response')
+        }
+      } catch (graphqlError: any) {
+        console.error(`❌ GraphQL update also failed: ${graphqlError.message}`)
+        throw new Error(
+          `Both REST and GraphQL failed. REST: ${restError.message}, GraphQL: ${graphqlError.message}`
+        )
+      }
+    }
+  }
+
   private async fetchDraftOrderDetails(draftOrderId: string): Promise<{
     note: string
     lineItems: Array<{
@@ -1080,7 +1542,25 @@ export default class BookingController {
         }
       )
 
-      const currentLineItems = currentDraftOrder.data?.draft_order?.line_items || []
+      const draftOrderData = currentDraftOrder.data?.draft_order
+      if (!draftOrderData) {
+        throw new Error('Unable to fetch draft order')
+      }
+
+      // Check draft order status - if checkout is open, updates won't propagate to final order
+      const status = draftOrderData.status || 'open'
+      const invoiceSent = draftOrderData.invoice_sent_at !== null
+      console.log(`📊 Draft order status: ${status}, Invoice sent: ${invoiceSent}`)
+
+      if (status === 'completed' || invoiceSent) {
+        console.warn(
+          `⚠️ Checkout is already open (status: ${status}, invoice_sent: ${invoiceSent})`
+        )
+        console.warn(`⚠️ Image will be added to draft order but may not appear in final order`)
+        console.warn(`💡 Recommendation: Add image before customer opens checkout URL`)
+      }
+
+      const currentLineItems = draftOrderData.line_items || []
 
       // Map updated line items with their variant IDs
       const updatedLineItems = currentLineItems.map((currentItem: any) => {
