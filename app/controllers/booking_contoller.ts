@@ -1492,25 +1492,6 @@ export default class BookingController {
     return sanitizedNote ? `${sanitizedNote}\n${imageMarker}` : imageMarker
   }
 
-  private mergeImageIntoLineItem(
-    lineItem: {
-      id: string
-      quantity: number
-      customAttributes: Array<{ key: string; value: string }>
-    },
-    imageUrl: string
-  ) {
-    const filteredAttributes = (lineItem.customAttributes || []).filter(
-      (attr) => attr?.key?.toLowerCase() !== 'image_url'
-    )
-
-    return {
-      id: lineItem.id,
-      quantity: lineItem.quantity,
-      customAttributes: [...filteredAttributes, { key: 'image_url', value: imageUrl }],
-    }
-  }
-
   private async updateDraftOrderContent(
     draftOrderId: string,
     payload: { note?: string; lineItems?: any[] }
