@@ -366,25 +366,32 @@ export default class BookingController {
         return `https://via.placeholder.com/800x600/4A90E2/FFFFFF?text=${encodeURIComponent(item.title)}`
       }
 
-      // Prepare customer data
+      // Use shipping address or fallback to billing address
+      const address = shopifyOrder.shipping_address || shopifyOrder.billing_address
+
+      // Prepare customer data - prioritize shipping address email
       const customer = {
         firstName: (
+          shopifyOrder.shipping_address?.first_name ||
           shopifyOrder.customer?.first_name ||
           shopifyOrder.billing_address?.first_name ||
           'Customer'
         ).substring(0, 100),
         lastName: (
+          shopifyOrder.shipping_address?.last_name ||
           shopifyOrder.customer?.last_name ||
           shopifyOrder.billing_address?.last_name ||
           'Unknown'
         ).substring(0, 100),
         email: (
+          shopifyOrder.shipping_address?.email ||
           shopifyOrder.customer?.email ||
           shopifyOrder.billing_address?.email ||
           shopifyOrder.email ||
           'no-email@example.com'
         ).substring(0, 254),
         phone: (
+          shopifyOrder.shipping_address?.phone ||
           shopifyOrder.customer?.phone ||
           shopifyOrder.billing_address?.phone ||
           ''
@@ -392,12 +399,48 @@ export default class BookingController {
       }
 
       console.log('👤 Customer:', customer.email)
-
-      // Use shipping address or fallback to billing address
-      const address = shopifyOrder.shipping_address || shopifyOrder.billing_address
+      console.log('📧 Email source:', {
+        shipping_email: shopifyOrder.shipping_address?.email || 'N/A',
+        customer_email: shopifyOrder.customer?.email || 'N/A',
+        billing_email: shopifyOrder.billing_address?.email || 'N/A',
+        used: customer.email,
+      })
       if (!address) {
         console.error('❌ No shipping or billing address found')
         return response.badRequest({ message: 'No address found in order' })
+      }
+
+      // Extract country code - try multiple fields and ensure it's a valid ISO code
+      let countryCode = ''
+      if (address?.country_code) {
+        countryCode = address.country_code.toUpperCase().substring(0, 2)
+      } else if (address?.country) {
+        // If country name is provided, try to extract code (this is a fallback)
+        const countryName = address.country.toUpperCase()
+        // Common country name to code mapping (basic fallback)
+        const countryMap: Record<string, string> = {
+          'UNITED STATES': 'US',
+          'USA': 'US',
+          'UNITED KINGDOM': 'GB',
+          'UK': 'GB',
+          'CANADA': 'CA',
+          'AUSTRALIA': 'AU',
+          'ITALY': 'IT',
+        }
+        countryCode = countryMap[countryName] || countryName.substring(0, 2)
+      }
+
+      // Validate country code is 2 characters (ISO 3166-1 alpha-2)
+      if (!countryCode || countryCode.length !== 2) {
+        console.error('❌ Invalid or missing country code:', {
+          country_code: address?.country_code,
+          country: address?.country,
+          extracted: countryCode,
+        })
+        return response.badRequest({
+          message: 'Invalid or missing country code in shipping address',
+          address: address,
+        })
       }
 
       const shippingAddress = {
@@ -409,19 +452,26 @@ export default class BookingController {
         city: (address?.city || '').substring(0, 100),
         postalCode: (address?.zip || address?.postal_code || '').substring(0, 20),
         stateCode: (address?.province_code || address?.state_code || '').substring(0, 10),
-        countryCode: (address?.country_code || '').substring(0, 2).toUpperCase(),
+        countryIsoCode: countryCode, // Gelato expects countryIsoCode, not countryCode
       }
 
-      console.log('🏠 Shipping to:', `${shippingAddress.city}, ${shippingAddress.countryCode}`)
+      console.log('🏠 Shipping to:', `${shippingAddress.city}, ${shippingAddress.countryIsoCode}`)
+      console.log('📋 Full address:', JSON.stringify(shippingAddress, null, 2))
 
       // Validate required address fields
       if (
         !shippingAddress.addressLine1 ||
         !shippingAddress.city ||
         !shippingAddress.postalCode ||
-        !shippingAddress.countryCode
+        !shippingAddress.countryIsoCode
       ) {
         console.error('❌ Incomplete shipping address')
+        console.error('Missing fields:', {
+          addressLine1: !shippingAddress.addressLine1,
+          city: !shippingAddress.city,
+          postalCode: !shippingAddress.postalCode,
+          countryIsoCode: !shippingAddress.countryIsoCode,
+        })
         return response.badRequest({
           message: 'Incomplete shipping address',
           address: shippingAddress,
