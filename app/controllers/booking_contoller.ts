@@ -366,32 +366,25 @@ export default class BookingController {
         return `https://via.placeholder.com/800x600/4A90E2/FFFFFF?text=${encodeURIComponent(item.title)}`
       }
 
-      // Use shipping address or fallback to billing address
-      const address = shopifyOrder.shipping_address || shopifyOrder.billing_address
-
-      // Prepare customer data - prioritize shipping address email
+      // Prepare customer data
       const customer = {
         firstName: (
-          shopifyOrder.shipping_address?.first_name ||
           shopifyOrder.customer?.first_name ||
           shopifyOrder.billing_address?.first_name ||
           'Customer'
         ).substring(0, 100),
         lastName: (
-          shopifyOrder.shipping_address?.last_name ||
           shopifyOrder.customer?.last_name ||
           shopifyOrder.billing_address?.last_name ||
           'Unknown'
         ).substring(0, 100),
         email: (
-          shopifyOrder.shipping_address?.email ||
           shopifyOrder.customer?.email ||
           shopifyOrder.billing_address?.email ||
           shopifyOrder.email ||
           'no-email@example.com'
         ).substring(0, 254),
         phone: (
-          shopifyOrder.shipping_address?.phone ||
           shopifyOrder.customer?.phone ||
           shopifyOrder.billing_address?.phone ||
           ''
@@ -399,79 +392,54 @@ export default class BookingController {
       }
 
       console.log('👤 Customer:', customer.email)
-      console.log('📧 Email source:', {
-        shipping_email: shopifyOrder.shipping_address?.email || 'N/A',
-        customer_email: shopifyOrder.customer?.email || 'N/A',
-        billing_email: shopifyOrder.billing_address?.email || 'N/A',
-        used: customer.email,
-      })
+
+      // Use shipping address or fallback to billing address
+      const address = shopifyOrder.shipping_address || shopifyOrder.billing_address
       if (!address) {
         console.error('❌ No shipping or billing address found')
         return response.badRequest({ message: 'No address found in order' })
       }
 
-      // Extract country code - try multiple fields and ensure it's a valid ISO code
-      let countryCode = ''
-      if (address?.country_code) {
-        countryCode = address.country_code.toUpperCase().substring(0, 2)
-      } else if (address?.country) {
-        // If country name is provided, try to extract code (this is a fallback)
-        const countryName = address.country.toUpperCase()
-        // Common country name to code mapping (basic fallback)
-        const countryMap: Record<string, string> = {
-          'UNITED STATES': 'US',
-          'USA': 'US',
-          'UNITED KINGDOM': 'GB',
-          'UK': 'GB',
-          'CANADA': 'CA',
-          'AUSTRALIA': 'AU',
-          'ITALY': 'IT',
-        }
-        countryCode = countryMap[countryName] || countryName.substring(0, 2)
-      }
+      // Format: firstName lastName, empty, addressLine1, empty, postCode city
+      const fullName = `${address?.first_name || ''} ${address?.last_name || ''}`.trim()
+      const postCode = (address?.zip || address?.postal_code || '').trim()
+      const city = (address?.city || '').trim()
 
-      // Validate country code is 2 characters (ISO 3166-1 alpha-2)
-      if (!countryCode || countryCode.length !== 2) {
-        console.error('❌ Invalid or missing country code:', {
-          country_code: address?.country_code,
-          country: address?.country,
-          extracted: countryCode,
-        })
+      // Extract country code - required by Gelato
+      const countryCode = (address?.country_code || '').substring(0, 2).toUpperCase()
+      if (!countryCode) {
+        console.error('❌ Missing country code in address')
         return response.badRequest({
-          message: 'Invalid or missing country code in shipping address',
+          message: 'Missing country code in shipping address',
           address: address,
         })
       }
 
       const shippingAddress = {
-        companyName: (address?.company || '').substring(0, 100),
-        firstName: (address?.first_name || '').substring(0, 100),
-        lastName: (address?.last_name || '').substring(0, 100),
+        firstName: fullName.substring(0, 100),
+        lastName: '', // Empty as per requirement
         addressLine1: (address?.address1 || '').substring(0, 200),
-        addressLine2: (address?.address2 || '').substring(0, 200),
-        city: (address?.city || '').substring(0, 100),
-        postalCode: (address?.zip || address?.postal_code || '').substring(0, 20),
-        stateCode: (address?.province_code || address?.state_code || '').substring(0, 10),
-        countryIsoCode: countryCode, // Gelato expects countryIsoCode, not countryCode
+        addressLine2: '', // Empty as per requirement
+        city: city.substring(0, 100), // City only (e.g., "Segrate")
+        postCode: postCode.substring(0, 20), // Post code separately (e.g., "20054")
+        state: address?.province_code || address?.state_code || '', // State/province code
+        country: countryCode, // Country code (required by Gelato)
+        countryIsoCode: countryCode, // Country ISO code (required by Gelato - must not be blank)
+        destination: countryCode, // Destination country code
       }
 
-      console.log('🏠 Shipping to:', `${shippingAddress.city}, ${shippingAddress.countryIsoCode}`)
-      console.log('📋 Full address:', JSON.stringify(shippingAddress, null, 2))
+      console.log('🏠 Shipping to:', `${shippingAddress.city}, ${shippingAddress.country}`)
 
       // Validate required address fields
       if (
+        !shippingAddress.firstName ||
         !shippingAddress.addressLine1 ||
         !shippingAddress.city ||
-        !shippingAddress.postalCode ||
+        !shippingAddress.postCode ||
+        !shippingAddress.country ||
         !shippingAddress.countryIsoCode
       ) {
         console.error('❌ Incomplete shipping address')
-        console.error('Missing fields:', {
-          addressLine1: !shippingAddress.addressLine1,
-          city: !shippingAddress.city,
-          postalCode: !shippingAddress.postalCode,
-          countryIsoCode: !shippingAddress.countryIsoCode,
-        })
         return response.badRequest({
           message: 'Incomplete shipping address',
           address: shippingAddress,
@@ -571,6 +539,7 @@ export default class BookingController {
       }
 
       console.log('🚀 Sending to Gelato...')
+      console.log('📦 Gelato Payload:', JSON.stringify(gelatoPayload, null, 2))
 
       // Send real request to Gelato
       try {
@@ -582,14 +551,29 @@ export default class BookingController {
           timeout: 15000,
         })
 
+        console.log(
+          '📍 Shipping Address in Payload:',
+          JSON.stringify(gelatoPayload.shippingAddress, null, 2)
+        )
+        console.log('📥 Full Gelato Response:', JSON.stringify(gelatoResponse.data, null, 2))
         console.log('✅ Gelato Order Created Successfully!', {
-          gelatoOrderId: gelatoResponse.data.order?.id,
-          status: gelatoResponse.data.order?.status,
+          gelatoOrderId: gelatoResponse.data.id || gelatoResponse.data.order?.id,
+          orderReferenceId: gelatoResponse.data.orderReferenceId,
+          fulfillmentStatus: gelatoResponse.data.fulfillmentStatus,
+          financialStatus: gelatoResponse.data.financialStatus,
+          currency: gelatoResponse.data.currency,
+          totalInclVat: gelatoResponse.data.receipts?.[0]?.totalInclVat,
+          shipmentMethod: gelatoResponse.data.shipment?.shipmentMethodName,
+          minDeliveryDate: gelatoResponse.data.shipment?.minDeliveryDate,
+          maxDeliveryDate: gelatoResponse.data.shipment?.maxDeliveryDate,
         })
 
         return response.ok({
           message: 'Order sent to Gelato successfully',
-          gelatoOrderId: gelatoResponse.data.order?.id,
+          gelatoOrderId: gelatoResponse.data.id || gelatoResponse.data.order?.id,
+          orderReferenceId: gelatoResponse.data.orderReferenceId,
+          fulfillmentStatus: gelatoResponse.data.fulfillmentStatus,
+          financialStatus: gelatoResponse.data.financialStatus,
           shopifyOrderId: shopifyOrder.id,
           processedItems: items.length,
           skippedItems: skippedItems.length > 0 ? skippedItems : undefined,
