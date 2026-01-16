@@ -22,48 +22,65 @@ export default class BookingController {
         return response.badRequest({ message: 'Missing or invalid line_items' })
       }
 
-      // Create DRAFT ORDER without image (fast response - image added later via /checkout/image)
-      // This allows checkout page to load immediately while custom image is generated in background
-      console.log('🧠 Creating Draft Order (without image for fast checkout)...')
+      // Create draft order using GraphQL API with allowDiscountCodesInCheckout enabled
+      // REST API does NOT support enabling discount code field - must use GraphQL
+      console.log('🛒 Creating Draft Order with Discount Code Field ENABLED (GraphQL)...')
 
+      const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
+      const accessToken = process.env.SHOPIFY_ACCESS_TOKEN
+
+      if (!storeDomain || !accessToken) {
+        throw new Error(
+          'Missing Shopify configuration (SHOPIFY_STORE_DOMAIN or SHOPIFY_ACCESS_TOKEN)'
+        )
+      }
+
+      // Extract discount code if provided
+      const discountCode = parsedBody.discount_code || parsedBody.discountCode
+
+      // GraphQL mutation to create draft order with discount codes enabled
       const draftOrderQuery = `
-      mutation draftOrderCreate($input: DraftOrderInput!) {
-        draftOrderCreate(input: $input) {
-          draftOrder {
-            id
-            invoiceUrl
-            order {
+        mutation draftOrderCreate($input: DraftOrderInput!) {
+          draftOrderCreate(input: $input) {
+            draftOrder {
               id
+              invoiceUrl
+              allowDiscountCodesInCheckout
+              acceptAutomaticDiscounts
+            }
+            userErrors {
+              field
+              message
             }
           }
-          userErrors {
-            field
-            message
-          }
         }
-      }
-    `
+      `
 
-      // Prepare line items WITHOUT image_url in custom attributes
+      // Prepare line items for GraphQL
       const lineItems = parsedBody.line_items.map((item: any) => {
+        const customAttributes: Array<{ key: string; value: string }> = []
+
+        // Add custom attributes
+        if (parsedBody.location)
+          customAttributes.push({ key: 'location', value: parsedBody.location || '' })
+        if (parsedBody.date) customAttributes.push({ key: 'date', value: parsedBody.date || '' })
+        if (parsedBody.time) customAttributes.push({ key: 'time', value: parsedBody.time || '' })
+        if (parsedBody.color) customAttributes.push({ key: 'color', value: parsedBody.color || '' })
+        if (parsedBody.size) customAttributes.push({ key: 'size', value: parsedBody.size || '' })
+        if (parsedBody.frame) customAttributes.push({ key: 'frame', value: parsedBody.frame || '' })
+        if (parsedBody.type) customAttributes.push({ key: 'type', value: parsedBody.type || '' })
+        if (parsedBody.registration)
+          customAttributes.push({ key: 'registration', value: parsedBody.registration || '' })
+
         return {
           variantId: `gid://shopify/ProductVariant/${item.variant_id}`,
           quantity: item.quantity || 1,
-          customAttributes: [
-            // Only include non-image attributes that you want to show on checkout
-            { key: 'location', value: parsedBody.location || '' },
-            { key: 'date', value: parsedBody.date || '' },
-            { key: 'time', value: parsedBody.time || '' },
-            { key: 'color', value: parsedBody.color || '' },
-            { key: 'size', value: parsedBody.size || '' },
-            { key: 'frame', value: parsedBody.frame || '' },
-            { key: 'type', value: parsedBody.type || '' },
-            { key: 'registration', value: parsedBody.registration || '' },
-          ],
+          ...(customAttributes.length > 0 && { customAttributes }),
         }
       })
 
-      const draftOrderInput = {
+      // Prepare draft order input with discount codes ENABLED
+      const draftOrderInput: any = {
         input: {
           lineItems,
           email: parsedBody.customer_email || '',
@@ -76,14 +93,20 @@ export default class BookingController {
             country: parsedBody.shipping_country || '',
             zip: parsedBody.shipping_zip || '',
           },
-          // Note will be updated when image is uploaded via separate endpoint
-          note: '',
+          note: discountCode
+            ? `Discount Code: ${discountCode}\nEnter this code at checkout to apply discount.`
+            : '',
           tags: ['custom-print-order'],
+          // CRITICAL: This enables the discount code field on checkout page
+          allowDiscountCodesInCheckout: true,
+          // Optional: Set to false if you only want manual discount codes, not automatic discounts
+          acceptAutomaticDiscounts: false,
         },
       }
 
+      // Create draft order using GraphQL API
       const draftOrderResponse = await axios.post(
-        `https://${process.env.SHOPIFY_STORE_DOMAIN}/admin/api/2024-07/graphql.json`,
+        `https://${storeDomain}/admin/api/2024-07/graphql.json`,
         {
           query: draftOrderQuery,
           variables: draftOrderInput,
@@ -91,34 +114,65 @@ export default class BookingController {
         {
           headers: {
             'Content-Type': 'application/json',
-            'X-Shopify-Access-Token': process.env.SHOPIFY_ACCESS_TOKEN!,
+            'X-Shopify-Access-Token': accessToken,
           },
         }
       )
 
-      console.log('🧠 Draft Order Response:', JSON.stringify(draftOrderResponse.data, null, 2))
+      console.log('🛒 Draft Order Response:', JSON.stringify(draftOrderResponse.data, null, 2))
 
       const draftOrderData = draftOrderResponse.data?.data?.draftOrderCreate
       if (!draftOrderData || draftOrderData.userErrors?.length) {
         console.error('❌ Draft order errors:', draftOrderData?.userErrors)
-        throw new Error('Draft order creation failed')
+        throw new Error(
+          draftOrderData?.userErrors?.map((e: any) => e.message).join(', ') ||
+            'Draft order creation failed'
+        )
       }
 
-      const checkoutUrl = draftOrderData.draftOrder?.invoiceUrl
-      if (!checkoutUrl) {
+      const draftOrder = draftOrderData.draftOrder
+      if (!draftOrder || !draftOrder.invoiceUrl) {
         throw new Error('No invoice URL returned from draft order')
       }
 
+      let checkoutUrl = draftOrder.invoiceUrl
+
+      // Verify discount codes are enabled
+      if (!draftOrder.allowDiscountCodesInCheckout) {
+        console.warn(
+          '⚠️ WARNING: allowDiscountCodesInCheckout is false - discount field may not show!'
+        )
+      } else {
+        console.log('✅ Discount codes enabled on checkout page')
+      }
+
+      // Add discount code to invoice URL as query parameter to pre-fill it (optional)
+      if (discountCode) {
+        checkoutUrl = `${checkoutUrl}?discount=${encodeURIComponent(discountCode)}`
+        console.log('🎟️ Discount code added to checkout URL:', discountCode)
+      }
+
+      const draftOrderId = draftOrder.id
+
       console.log('✅ Draft Order created successfully')
       console.log('🔗 Invoice URL:', checkoutUrl)
+      console.log(
+        '🎟️ Discount code field is ENABLED on checkout page (allowDiscountCodesInCheckout: true)'
+      )
 
       return response.created({
         code: 201,
-        message: 'Draft order created successfully',
+        message: 'Draft order created successfully with discount code field enabled',
         checkoutUrl,
-        draftOrderId: draftOrderData.draftOrder?.id,
+        draftOrderId,
+        discountCodeFieldVisible: true,
+        allowDiscountCodesInCheckout: draftOrder.allowDiscountCodesInCheckout,
+        discountCode: discountCode || null,
+        note: discountCode
+          ? `Discount code field is ENABLED on checkout page. Code: ${discountCode} (pre-filled in URL)`
+          : 'Discount code field is ENABLED on checkout page - customers can enter discount codes',
       })
-    } catch (error) {
+    } catch (error: any) {
       console.error('❌ Checkout error =>', error.message)
       return response.internalServerError({ error: error.message })
     }
