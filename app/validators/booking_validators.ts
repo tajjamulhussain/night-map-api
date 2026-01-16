@@ -52,5 +52,7 @@ export const createBookingValidator = vine.compile(
     frame: vine.string().optional(),
     type: vine.string().optional(),
     image_url: vine.string().optional(),
+    discount_code: vine.string().optional(),
+    discountCode: vine.string().optional(),
   })
 )
