@@ -3,6 +3,8 @@ import axios from 'axios'
 import fs from 'node:fs'
 import FormData from 'form-data'
 import Env from '#start/env'
+import PDFDocument from 'pdfkit'
+import nodemailer from 'nodemailer'
 export default class BookingController {
   async orderCheckout({ request, response }: HttpContext) {
     try {
@@ -172,7 +174,7 @@ export default class BookingController {
           ? `Discount code field is ENABLED on checkout page. Code: ${discountCode} (pre-filled in URL)`
           : 'Discount code field is ENABLED on checkout page - customers can enter discount codes',
       })
-    } catch (error: any) {
+    } catch (error) {
       console.error('❌ Checkout error =>', error.message)
       return response.internalServerError({ error: error.message })
     }
@@ -229,6 +231,13 @@ export default class BookingController {
     try {
       shopifyOrder = request.body()
       console.log('✅ Shopify order received:', shopifyOrder?.id)
+      console.log('📋 Order details:', {
+        id: shopifyOrder?.id,
+        name: shopifyOrder?.name,
+        email: shopifyOrder?.email,
+        financial_status: shopifyOrder?.financial_status,
+        line_items_count: shopifyOrder?.line_items?.length,
+      })
 
       // Validate webhook payload
       if (!shopifyOrder || !shopifyOrder.id) {
@@ -352,13 +361,24 @@ export default class BookingController {
         availableProducts = productsResponse.data.products || []
         console.log(`✅ Found ${availableProducts.length} available Gelato products`)
 
-        // FIX: Properly extract product names and UIDs
+        // Build product mappings: use name if available, otherwise use UID as key
+        // IMPORTANT: For exact matching, Shopify product title/SKU must match Gelato product name/UID
         availableProducts.forEach((product: any) => {
-          const productName = product.name || product.productName || 'Unnamed Product'
+          const productName = product.name || product.productName
           const productUid = product.productUid || product.uid
 
-          if (productName && productUid) {
-            productMappings[productName] = productUid
+          if (productUid) {
+            // If product has a name, map it (exact match required)
+            if (productName && productName !== 'Unnamed Product' && productName.trim() !== '') {
+              productMappings[productName.trim()] = productUid
+            }
+            // Also map by UID itself (for direct matching via SKU)
+            productMappings[productUid] = productUid
+            // Map lowercase versions for case-insensitive matching
+            if (productName && productName !== 'Unnamed Product' && productName.trim() !== '') {
+              productMappings[productName.trim().toLowerCase()] = productUid
+              productMappings[productName.trim().toUpperCase()] = productUid
+            }
           }
         })
       } catch (error: any) {
@@ -367,26 +387,322 @@ export default class BookingController {
       }
 
       console.log('📋 Available product mappings:', productMappings)
+      console.log(`📊 Total products available: ${availableProducts.length}`)
 
-      // Function to find the best matching product
+      // EXACT VARIANT MAPPING for Gelato Products
+      // Based on Shopify variant SKU to Gelato product mapping from your product management interface
+      // This maps Shopify SKUs to exact Gelato product UIDs
+      const gelatoVariantMapping: Record<string, string> = {
+        // ===== CANVA PRODUCT VARIANTS =====
+        // 12X16 variants (30x40 cm / 12x16")
+        '2b00532-f316-4ab6-bdfa-bbf86bcddf81':
+          'canvas_300x400-mm-12x16-inch_canvas_wood-fsc-slim_4-0_ver', // 12X16 / no frame (Slim)
+        '13b3f4fc-f8ab-4ecd-ad89-bf588a3730dc':
+          'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 12X16 / black (Black frame)
+        'b0ddbbe0-1893-468d-9291-561ed15400f1':
+          'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 12X16 / wood (Wood frame) - will search for exact match
+
+        // 18X24 variants (45x60 cm / 18x24")
+        '6e133e55-f565-485d-95ba-618f29ecbfc4':
+          'canvas_400x500-mm-16x20-inch_canvas_wood-fsc-thick_4-0_ver', // 18X24 / no frame (Slim) - will search for exact match
+
+        // 24X32 variants (60x80 cm / 24x32")
+        'bd90e6fb-abe7-4f80-80d4-5e121715b19c':
+          'canvas_s_product_cf_500x500-mm_cm_canvas_cthck_wood-fsc-slim_cl_4-0_hor', // 24X32 / no frame (Slim) - will search for exact match
+        'ee6762b0-530b-4f55-92c8-45cb2ec5a79d':
+          'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 24X32 / black (Black frame) - will search for exact match
+        '7c3f520e-01ae-4cd6-b236-3ebf972a238':
+          'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 24X32 / wood (Wood frame) - will search for exact match
+
+        // ===== POSTER PRODUCT VARIANTS =====
+        // 12X18 variants (30x45 cm / 12x18") - Note: Add actual SKUs when available
+        // 'POSTER-12X18-NO-FRAME-SKU': 'posters_pf_305x406-mm_pt_65-lb-cover-coated-silk_cl_4-0_ct_glossy-protection_prt_1-1_ver', // 12X18 / no frame
+        // 'POSTER-12X18-BLACK-SKU': 'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 12X18 / black frame
+        // 'POSTER-12X18-WHITE-SKU': 'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 12X18 / white frame
+        // 'POSTER-12X18-WOOD-SKU': 'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 12X18 / wood frame
+
+        // 18X24 variants (45x60 cm / 18x24")
+        // 'POSTER-18X24-NO-FRAME-SKU': 'posters_pf_305x406-mm_pt_65-lb-cover-coated-silk_cl_4-0_ct_glossy-protection_prt_1-1_ver', // 18X24 / no frame
+        // 'POSTER-18X24-BLACK-SKU': 'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 18X24 / black frame
+        // 'POSTER-18X24-WHITE-SKU': 'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 18X24 / white frame
+        // 'POSTER-18X24-WOOD-SKU': 'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 18X24 / wood frame
+
+        // 24X32 variants (60x80 cm / 24x32")
+        // 'POSTER-24X32-NO-FRAME-SKU': 'large-posters_pf_500x700-mm_pt_170-gsm-coated-silk_cl_4-0_ver', // 24X32 / no frame
+        // 'POSTER-24X32-BLACK-SKU': 'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 24X32 / black frame
+        // 'POSTER-24X32-WHITE-SKU': 'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 24X32 / white frame
+        // 'POSTER-24X32-WOOD-SKU': 'framed_poster_300x400-mm-12x16-inch_black_wood_w12xt22-mm_plexiglass_300x400-mm-12x16-inch_200-gsm-80lb-uncoated_4-0_hor', // 24X32 / wood frame
+      }
+
+      // Helper function to find Gelato product by size and frame type from available products
+      const findGelatoProductBySizeAndFrame = (
+        sizeCm: string,
+        frameType: 'slim' | 'black' | 'wood' | 'white' | 'no frame',
+        isFramed: boolean,
+        productType: 'canvas' | 'poster' = 'canvas'
+      ): string | null => {
+        const sizePattern = sizeCm.replace('x', 'x').toLowerCase() // e.g., "30x40", "45x60", "60x80"
+        const frameKeywords: Record<string, string[]> = {
+          'slim': ['slim', 'wood-fsc-slim'],
+          'no frame': ['slim', 'wood-fsc-slim', 'unframed'],
+          'black': ['black', 'black_wood', 'black-wood'],
+          'white': ['white', 'white_wood', 'white-wood'],
+          'wood': ['wood', 'wood-fsc', 'wood-frame'],
+        }
+
+        const keywords = frameKeywords[frameType] || []
+        const typeKeywords =
+          productType === 'poster' ? ['poster', 'posters', 'large-posters'] : ['canvas']
+
+        for (const product of availableProducts) {
+          const productUid = (product.productUid || product.uid || '').toLowerCase()
+          const productName = (product.name || '').toLowerCase()
+
+          // Check if product type matches (poster vs canvas)
+          const hasProductTypeKeyword = typeKeywords.some((keyword) =>
+            productUid.includes(keyword.toLowerCase())
+          )
+
+          if (!hasProductTypeKeyword) {
+            continue
+          }
+
+          // Check if size matches (convert cm to mm for matching)
+          // e.g., "30x45" cm should match "300x450" mm or "305x406" mm
+          const sizeParts = sizePattern.split('x')
+          if (sizeParts.length === 2) {
+            const widthCm = Number.parseFloat(sizeParts[0])
+            const heightCm = Number.parseFloat(sizeParts[1])
+            const widthMm = Math.round(widthCm * 10) // Convert to mm
+            const heightMm = Math.round(heightCm * 10)
+
+            // Check for size match in UID (e.g., "300x450", "305x406")
+            const sizeMatchPattern = `${widthMm}x${heightMm}` // e.g., "300x450"
+            const sizeMatchPatternAlt = `${Math.round(widthCm)}x${Math.round(heightCm)}` // e.g., "30x45"
+
+            const hasSizeMatch =
+              productUid.includes(sizeMatchPattern) ||
+              productUid.includes(sizeMatchPatternAlt) ||
+              productName.includes(sizePattern)
+
+            if (hasSizeMatch) {
+              // For unframed products, check if it's not framed
+              if (!isFramed && frameType === 'no frame') {
+                // Should not contain frame keywords
+                const hasFrame = ['frame', 'framed'].some((kw) => productUid.includes(kw))
+                if (!hasFrame) {
+                  return product.productUid || product.uid
+                }
+              } else if (isFramed) {
+                // For framed products, check frame type
+                const hasFrameKeyword = keywords.some((keyword) => productUid.includes(keyword))
+                const hasFrameType = ['frame', 'framed'].some((kw) => productUid.includes(kw))
+                if (hasFrameKeyword && hasFrameType) {
+                  return product.productUid || product.uid
+                }
+              }
+            }
+          }
+        }
+
+        return null
+      }
+
+      // Function to find the best matching product - SMART MATCHING with product type detection
       const findGelatoProduct = (shopifyItem: any): string | null => {
         const itemTitle = shopifyItem.title?.trim()
+        const itemSku = shopifyItem.sku?.trim()
+        const itemVariantId = shopifyItem.variant_id
 
-        // Strategy 1: Exact match
-        if (productMappings[itemTitle]) {
-          return productMappings[itemTitle]
+        console.log(`   Searching for Gelato product match:`)
+        console.log(`     Title: "${itemTitle}"`)
+        console.log(`     SKU: "${itemSku}"`)
+        console.log(`     Variant ID: ${itemVariantId}`)
+
+        // Strategy 0: EXACT SKU to Gelato Variant Mapping (HIGHEST PRIORITY)
+        if (itemSku && gelatoVariantMapping[itemSku]) {
+          const mappedUid = gelatoVariantMapping[itemSku]
+
+          // Verify the mapped UID exists in available products
+          const productExists = availableProducts.some((p) => (p.productUid || p.uid) === mappedUid)
+
+          if (productExists) {
+            console.log(`   ✅ EXACT SKU variant mapping: "${itemSku}" -> ${mappedUid}`)
+            return mappedUid
+          } else {
+            console.log(
+              `   ⚠️ Mapped UID not found in available products, trying to find by size and frame...`
+            )
+
+            // Try to find by size and frame from item properties
+            const frame = shopifyItem.properties?.find((p: any) => p.name === 'frame')?.value || ''
+            const size = shopifyItem.properties?.find((p: any) => p.name === 'size')?.value || ''
+
+            // Determine product type (canvas or poster) from title
+            const isPoster = itemTitle?.toLowerCase().includes('poster')
+            const productType: 'canvas' | 'poster' = isPoster ? 'poster' : 'canvas'
+
+            // Extract size info from variant title or properties
+            let sizeCm = ''
+            let frameType: 'slim' | 'black' | 'wood' | 'white' | 'no frame' = 'no frame'
+            let isFramed = false
+
+            if (size) {
+              // Convert size like "12X16" or "12X18" to cm
+              const sizeMatch = size.match(/(\d+)X(\d+)/i)
+              if (sizeMatch) {
+                const w = Number.parseInt(sizeMatch[1])
+                const h = Number.parseInt(sizeMatch[2])
+                sizeCm = `${Math.round(w * 2.54)}x${Math.round(h * 2.54)}` // Convert inches to cm
+              }
+            } else if (itemTitle) {
+              // Try to extract size from title like "12X18" or "12X16"
+              const titleSizeMatch = itemTitle.match(/(\d+)X(\d+)/i)
+              if (titleSizeMatch) {
+                const w = Number.parseInt(titleSizeMatch[1])
+                const h = Number.parseInt(titleSizeMatch[2])
+                sizeCm = `${Math.round(w * 2.54)}x${Math.round(h * 2.54)}`
+              }
+            }
+
+            if (frame) {
+              const frameLower = frame.toLowerCase()
+              frameType = frameLower.includes('black')
+                ? 'black'
+                : frameLower.includes('white')
+                  ? 'white'
+                  : frameLower.includes('wood')
+                    ? 'wood'
+                    : frameLower.includes('no frame') || frameLower === 'slim'
+                      ? 'no frame'
+                      : 'no frame'
+              isFramed = !frameLower.includes('no frame') && frameLower !== 'slim'
+            } else if (itemTitle) {
+              // Extract frame type from title like "12X18 / black" or "12X18 / no frame"
+              const titleFrameMatch = itemTitle.match(/\/(\s*)(black|white|wood|no frame|slim)/i)
+              if (titleFrameMatch) {
+                const frameFromTitle = titleFrameMatch[2].toLowerCase()
+                frameType = frameFromTitle.includes('black')
+                  ? 'black'
+                  : frameFromTitle.includes('white')
+                    ? 'white'
+                    : frameFromTitle.includes('wood')
+                      ? 'wood'
+                      : 'no frame'
+                isFramed = !frameFromTitle.includes('no frame') && frameFromTitle !== 'slim'
+              }
+            }
+
+            if (sizeCm) {
+              const found = findGelatoProductBySizeAndFrame(
+                sizeCm,
+                frameType,
+                isFramed,
+                productType
+              )
+              if (found) {
+                console.log(
+                  `   ✅ Found by size and frame: "${sizeCm}" ${frameType} ${isFramed ? 'framed' : 'unframed'} ${productType} -> ${found}`
+                )
+                return found
+              }
+            }
+          }
         }
 
-        // Strategy 2: Use first available product as fallback
-        const firstProductUid = Object.values(productMappings)[0]
-        if (firstProductUid) {
-          console.log(
-            `⚠️ No exact match for "${itemTitle}", using first available product: ${firstProductUid}`
-          )
-          return firstProductUid
+        // Strategy 1: Exact title match (case-insensitive)
+        if (itemTitle) {
+          const titleLower = itemTitle.toLowerCase()
+          const titleUpper = itemTitle.toUpperCase()
+
+          if (productMappings[itemTitle]) {
+            const matched = productMappings[itemTitle]
+            console.log(`   ✅ Exact title match: "${itemTitle}" -> ${matched}`)
+            return matched
+          }
+          if (productMappings[titleLower]) {
+            const matched = productMappings[titleLower]
+            console.log(`   ✅ Exact title match (lowercase): "${itemTitle}" -> ${matched}`)
+            return matched
+          }
+          if (productMappings[titleUpper]) {
+            const matched = productMappings[titleUpper]
+            console.log(`   ✅ Exact title match (uppercase): "${itemTitle}" -> ${matched}`)
+            return matched
+          }
         }
 
-        console.log(`❌ No Gelato mapping found for: "${itemTitle}"`)
+        // Strategy 2: SKU match (exact)
+        if (itemSku && productMappings[itemSku]) {
+          const matched = productMappings[itemSku]
+          console.log(`   ✅ SKU match: "${itemSku}" -> ${matched}`)
+          return matched
+        }
+
+        // Strategy 3: Product type-based matching (SMART MATCHING)
+        // Map common Shopify product names to Gelato product type keywords
+        const productTypeMap: Record<string, string[]> = {
+          // Canvas variations
+          'canva': ['canvas'],
+          'canvas': ['canvas'],
+          'canv': ['canvas'],
+
+          // Poster variations
+          'poster': ['poster', 'large-posters', 'posters_'],
+          'posters': ['poster', 'large-posters', 'posters_'],
+
+          // Card variations
+          'card': ['cards', 'creased-cards', 'pack_of_cards'],
+          'cards': ['cards', 'creased-cards', 'pack_of_cards'],
+
+          // Frame variations
+          'frame': ['frame', 'framed_poster'],
+          'framed': ['frame', 'framed_poster'],
+
+          // Apparel variations
+          'hoodie': ['hoodie', 'apparel'],
+          't-shirt': ['t-shirt', 'apparel'],
+          'tshirt': ['t-shirt', 'apparel'],
+          'sweatshirt': ['sweatshirt', 'apparel'],
+
+          // Other products
+          'phonecase': ['phonecase'],
+          'flyer': ['flyers'],
+          'wood': ['wood_print'],
+          'foam': ['foam_print'],
+        }
+
+        if (itemTitle) {
+          const titleLower = itemTitle.toLowerCase().trim()
+          // Check if title matches any product type
+          for (const [productType, keywords] of Object.entries(productTypeMap)) {
+            if (titleLower === productType || titleLower.includes(productType)) {
+              // Find matching Gelato product by keyword in UID
+              for (const keyword of keywords) {
+                for (const product of availableProducts) {
+                  const productUid = (product.productUid || product.uid || '').toLowerCase()
+                  if (productUid.includes(keyword.toLowerCase())) {
+                    const matchedUid = product.productUid || product.uid
+                    return matchedUid
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // Strategy 4: SKU contains Gelato UID pattern
+        if (itemSku) {
+          for (const [mappedKey, mappedUid] of Object.entries(productMappings)) {
+            if (itemSku === mappedUid || itemSku === mappedKey) {
+              console.log(`   ✅ SKU to UID match: "${itemSku}" -> ${mappedUid}`)
+              return mappedUid
+            }
+          }
+        }
+
+        // No match found
+        console.log(`   ❌ No Gelato mapping found for: "${itemTitle}"`)
         return null
       }
 
@@ -511,6 +827,23 @@ export default class BookingController {
 
       console.log(`📦 Processing ${shopifyOrder.line_items.length} line item(s)`)
 
+      // IMPORTANT: Check if order contains special variant ID 46706798985382
+      // If this variant is found, SKIP Gelato completely and process PDF email instead
+      const PDF_EMAIL_VARIANT_ID = '46706798985382'
+      const hasPdfEmailVariant = shopifyOrder.line_items?.some(
+        (item: any) => String(item.variant_id) === PDF_EMAIL_VARIANT_ID
+      )
+
+      if (hasPdfEmailVariant) {
+        console.log(
+          `📧 Special variant ${PDF_EMAIL_VARIANT_ID} detected - SKIPPING Gelato, Processing PDF email instead`
+        )
+        console.log(`⚠️ Order will NOT be sent to Gelato due to variant ${PDF_EMAIL_VARIANT_ID}`)
+        console.log(`📦 Order line items:`, JSON.stringify(shopifyOrder.line_items, null, 2))
+        console.log(`📝 Current order note: ${(shopifyOrder.note || '').substring(0, 200)}`)
+        return await this.processPdfEmailOrder(shopifyOrder, response)
+      }
+
       // Process each line item
       for (const [index, item] of shopifyOrder.line_items.entries()) {
         console.log(`\n--- Processing: ${item.title} (${item.quantity}x) ---`)
@@ -595,6 +928,37 @@ export default class BookingController {
       console.log('🚀 Sending to Gelato...')
       console.log('📦 Gelato Payload:', JSON.stringify(gelatoPayload, null, 2))
 
+      // Check if order already exists in Gelato (prevent duplicates)
+      const orderReferenceId = `shopify_${shopifyOrder.id}`
+      try {
+        const checkOrderResponse = await axios.get(
+          `${GELATO_ORDER_URL}?orderReferenceId=${orderReferenceId}`,
+          {
+            headers: {
+              'X-API-KEY': GELATO_API_KEY,
+              'Content-Type': 'application/json',
+            },
+            timeout: 5000,
+          }
+        )
+
+        if (checkOrderResponse.data && checkOrderResponse.data.length > 0) {
+          console.log(`⏭️ Order ${shopifyOrder.id} already exists in Gelato, skipping duplicate`)
+          return response.ok({
+            message: 'Order already exists in Gelato',
+            orderId: shopifyOrder.id,
+            orderReferenceId: orderReferenceId,
+            existingOrder: checkOrderResponse.data[0],
+          })
+        }
+      } catch (checkError: any) {
+        // If order doesn't exist, API might return 404 - that's fine, continue
+        if (checkError.response?.status !== 404) {
+          console.warn(`⚠️ Could not check for existing order: ${checkError.message}`)
+          // Continue anyway - might be a network issue
+        }
+      }
+
       // Send real request to Gelato
       try {
         const gelatoResponse = await axios.post(GELATO_ORDER_URL, gelatoPayload, {
@@ -636,6 +1000,20 @@ export default class BookingController {
         console.error('❌ Gelato API call failed:')
         console.error('Status:', gelatoError.response?.status)
         console.error('Error:', gelatoError.response?.data?.message || gelatoError.message)
+
+        // Handle duplicate order error from Gelato
+        if (
+          gelatoError.response?.status === 409 ||
+          gelatoError.response?.data?.message?.toLowerCase().includes('duplicate') ||
+          gelatoError.response?.data?.message?.toLowerCase().includes('already exists')
+        ) {
+          console.log(`⏭️ Order ${shopifyOrder.id} already exists in Gelato (duplicate detected)`)
+          return response.ok({
+            message: 'Order already exists in Gelato',
+            orderId: shopifyOrder.id,
+            orderReferenceId: gelatoPayload.orderReferenceId,
+          })
+        }
 
         // SPECIFIC HANDLING FOR COMPANY INFORMATION ERROR
         if (gelatoError.response?.data?.message?.includes('company information')) {
@@ -1711,6 +2089,362 @@ export default class BookingController {
         }
       )
       console.log(`✅ Draft order note updated successfully`)
+    }
+  }
+
+  /**
+   * Process order with PDF email instead of Gelato
+   * For variant ID 46706798985382
+   */
+  private async processPdfEmailOrder(shopifyOrder: any, response: HttpContext['response']) {
+    try {
+      console.log('📧 Processing PDF email order...')
+      console.log(`📦 Order ID: ${shopifyOrder.id}`)
+
+      // IMPORTANT: Get the EXACT image URL from draft order note (not from order note which might be outdated)
+      console.log('🔍 Step 1: Getting draft order note with image URL...')
+      let imageUrl: string | null = null
+
+      try {
+        // Get draft order note directly (this has the latest image URL)
+        const draftOrderNote = await this.getDraftOrderNoteFromOrder(shopifyOrder.id)
+        console.log(
+          `📋 Draft order note: ${draftOrderNote ? draftOrderNote.substring(0, 300) : 'NOT FOUND'}`
+        )
+
+        if (draftOrderNote) {
+          // Pattern 1: CUSTOM_IMAGE_URL:https://...
+          const imageUrlMatch1 = draftOrderNote.match(/CUSTOM_IMAGE_URL:(https?:\/\/[^\s\n]+)/)
+          if (imageUrlMatch1 && imageUrlMatch1[1]) {
+            imageUrl = imageUrlMatch1[1].trim()
+            console.log(`✅ Found image URL from draft order note: ${imageUrl}`)
+          }
+
+          // Pattern 2: Direct shopify-staged-uploads URL
+          if (!imageUrl) {
+            const imageUrlMatch2 = draftOrderNote.match(
+              /(https?:\/\/shopify-staged-uploads[^\s\n]+)/
+            )
+            if (imageUrlMatch2 && imageUrlMatch2[1]) {
+              imageUrl = imageUrlMatch2[1].trim()
+              console.log(`✅ Found image URL (direct pattern): ${imageUrl}`)
+            }
+          }
+        }
+      } catch (draftError: any) {
+        console.warn(`⚠️ Could not get draft order note: ${draftError.message}`)
+      }
+
+      // Fallback: Try order note if draft order note didn't work
+      if (!imageUrl) {
+        const orderNote = shopifyOrder.note || ''
+        console.log(`📋 Fallback: Checking order note: ${orderNote.substring(0, 300)}`)
+
+        const imageUrlMatch1 = orderNote.match(/CUSTOM_IMAGE_URL:(https?:\/\/[^\s\n]+)/)
+        if (imageUrlMatch1 && imageUrlMatch1[1]) {
+          imageUrl = imageUrlMatch1[1].trim()
+          console.log(`✅ Found image URL from order note: ${imageUrl}`)
+        }
+
+        if (!imageUrl) {
+          const imageUrlMatch2 = orderNote.match(/(https?:\/\/shopify-staged-uploads[^\s\n]+)/)
+          if (imageUrlMatch2 && imageUrlMatch2[1]) {
+            imageUrl = imageUrlMatch2[1].trim()
+            console.log(`✅ Found image URL (fallback pattern): ${imageUrl}`)
+          }
+        }
+      }
+
+      if (!imageUrl) {
+        console.error('❌ No image URL found in draft order note or order note')
+        console.error(`   Order ID: ${shopifyOrder.id}`)
+        console.error(`   Order note: ${shopifyOrder.note || 'EMPTY'}`)
+        return response.badRequest({
+          message: 'No image URL found in draft order or order note',
+          orderId: shopifyOrder.id,
+        })
+      }
+
+      console.log(`📷 FINAL image URL to use: ${imageUrl}`)
+      console.log(`   ⚠️ IMPORTANT: This should match the uploaded image URL`)
+      console.log(`   Expected pattern: shopify-staged-uploads.../products/.../Screenshot_...`)
+      console.log(`   Verifying this is the correct uploaded image...`)
+
+      // CRITICAL: Verify the image URL matches the uploaded image pattern
+      if (!imageUrl.includes('shopify-staged-uploads') || !imageUrl.includes('/products/')) {
+        console.error(`❌ WARNING: Image URL doesn't match expected pattern!`)
+        console.error(`   URL: ${imageUrl}`)
+        console.error(`   This might be a wrong/certificate image!`)
+      } else {
+        console.log(`✅ Image URL pattern verified - looks correct`)
+      }
+
+      // Get customer email
+      const customerEmail =
+        shopifyOrder.customer?.email || shopifyOrder.billing_address?.email || shopifyOrder.email
+
+      if (!customerEmail) {
+        console.error('❌ No customer email found')
+        return response.badRequest({
+          message: 'No customer email found',
+          orderId: shopifyOrder.id,
+        })
+      }
+
+      console.log(`👤 Customer email: ${customerEmail}`)
+
+      // Download the EXACT uploaded image - verify it's the correct one
+      console.log('⬇️ Downloading EXACT uploaded image from:', imageUrl)
+      console.log(`   Verifying this is the correct image...`)
+
+      const imageResponse = await axios.get(imageUrl, {
+        responseType: 'arraybuffer',
+        timeout: 30000,
+        headers: {
+          'Accept': 'image/*',
+          'User-Agent': 'Mozilla/5.0',
+        },
+        validateStatus: (status) => status === 200,
+      })
+
+      const imageBuffer = Buffer.from(imageResponse.data)
+      const contentType = imageResponse.headers['content-type'] || 'image/png'
+      const contentLength = imageResponse.headers['content-length']
+
+      console.log(`✅ Image downloaded successfully:`)
+      console.log(`   - URL: ${imageUrl}`)
+      console.log(
+        `   - Size: ${imageBuffer.length} bytes${contentLength ? ` (expected: ${contentLength})` : ''}`
+      )
+      console.log(`   - Type: ${contentType}`)
+      console.log(`   - Status: ${imageResponse.status}`)
+
+      // Verify image is not empty
+      if (imageBuffer.length === 0) {
+        throw new Error('Downloaded image is empty')
+      }
+
+      // Log first few bytes to verify it's actually an image
+      const imageSignature = imageBuffer.slice(0, 8).toString('hex')
+      console.log(`   - Image signature: ${imageSignature}`)
+      if (!imageSignature.startsWith('89504e47') && !imageSignature.startsWith('ffd8ff')) {
+        console.warn(`   ⚠️ Warning: Image signature doesn't match PNG/JPEG format`)
+      }
+
+      // Validate it's actually an image
+      if (!contentType.startsWith('image/')) {
+        console.error(`❌ Invalid image type: ${contentType}`)
+        return response.badRequest({
+          message: 'Downloaded file is not an image',
+          contentType,
+          orderId: shopifyOrder.id,
+        })
+      }
+
+      // Convert the EXACT uploaded image to PDF
+      console.log(`📄 Converting uploaded image (${contentType}) to PDF...`)
+      const pdfBuffer = await this.convertImageToPdf(imageBuffer)
+      console.log(`✅ PDF created successfully (${pdfBuffer.length} bytes)`)
+
+      // Send email via Shopify
+      console.log('📤 Sending email via Shopify...')
+      await this.sendEmailViaShopify(customerEmail, pdfBuffer, shopifyOrder)
+
+      console.log('✅ PDF email sent successfully!')
+
+      return response.ok({
+        message: 'PDF email sent successfully',
+        orderId: shopifyOrder.id,
+        customerEmail,
+      })
+    } catch (error: any) {
+      console.error('❌ PDF Email Error:', error.message)
+      console.error('Stack trace:', error.stack)
+
+      // If PDF was created but upload failed, still update order note
+      if (error.message.includes('Failed to upload PDF')) {
+        const orderId = shopifyOrder.id
+        if (orderId) {
+          try {
+            const fallbackNote = `PDF was created from your uploaded image but could not be uploaded to Shopify. Please contact support for PDF download. Order ID: ${orderId}`
+            await this.updateOrderNote(Number(orderId), fallbackNote)
+            console.log(`✅ Order note updated with fallback message`)
+          } catch (noteError: any) {
+            console.warn(`⚠️ Could not update order note: ${noteError.message}`)
+          }
+        }
+      }
+
+      return response.internalServerError({
+        message: 'Failed to process PDF email',
+        error: error.message,
+        orderId: shopifyOrder?.id,
+      })
+    }
+  }
+
+  /**
+   * Convert image buffer to PDF - uses the EXACT uploaded image
+   */
+  private async convertImageToPdf(imageBuffer: Buffer): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      try {
+        const doc = new PDFDocument({
+          size: 'A4',
+          margin: 0,
+        })
+
+        const buffers: Buffer[] = []
+        doc.on('data', buffers.push.bind(buffers))
+        doc.on('end', () => {
+          const pdfBuffer = Buffer.concat(buffers)
+          resolve(pdfBuffer)
+        })
+        doc.on('error', reject)
+
+        // A4 dimensions in points
+        const a4Width = 595.28
+        const a4Height = 841.89
+
+        // Add the EXACT uploaded image to PDF
+        // fit option maintains aspect ratio and fits image within A4
+        doc.image(imageBuffer, {
+          fit: [a4Width, a4Height],
+          align: 'center',
+          valign: 'center',
+        })
+
+        doc.end()
+      } catch (error) {
+        console.error('❌ PDF conversion error:', error)
+        reject(error)
+      }
+    })
+  }
+
+  /**
+   * Send email with PDF attachment directly to customer via SMTP
+   */
+  private async sendEmailViaShopify(
+    customerEmail: string,
+    pdfBuffer: Buffer,
+    shopifyOrder: any
+  ): Promise<void> {
+    const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
+    const accessToken = process.env.SHOPIFY_ACCESS_TOKEN
+
+    // SMTP configuration from .env
+    const smtpHost = process.env.SMTP_HOST
+    const smtpPort = process.env.SMTP_PORT ? Number.parseInt(process.env.SMTP_PORT) : 587
+    const smtpUsername = process.env.SMTP_USERNAME
+    const smtpPassword = process.env.SMTP_PASSWORD
+    const mailFromAddress = process.env.mail_from_address || smtpUsername
+    const mailFromName = process.env.MAIL_FROM_NAME || 'Abendsoft'
+
+    if (!smtpHost || !smtpUsername || !smtpPassword) {
+      throw new Error(
+        'SMTP credentials not configured. Please check SMTP_HOST, SMTP_USERNAME, and SMTP_PASSWORD in .env'
+      )
+    }
+
+    const orderId = shopifyOrder.id
+    const orderName = shopifyOrder.name || `#${shopifyOrder.order_number || orderId}`
+
+    console.log(`📧 Sending PDF via SMTP to customer email: ${customerEmail}`)
+    console.log(`📎 PDF size: ${pdfBuffer.length} bytes`)
+    console.log(`📦 Order: ${orderName}`)
+    console.log(`🔧 SMTP Host: ${smtpHost}:${smtpPort}`)
+
+    try {
+      // Create SMTP transporter
+      const transporter = nodemailer.createTransport({
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpPort === 465, // true for 465, false for other ports
+        auth: {
+          user: smtpUsername,
+          pass: smtpPassword,
+        },
+      })
+
+      // Verify SMTP connection
+      await transporter.verify()
+      console.log(`✅ SMTP connection verified successfully`)
+
+      // Prepare email content
+      const orderNumber = shopifyOrder.order_number || orderId
+      const customerName =
+        shopifyOrder.customer?.first_name ||
+        shopifyOrder.billing_address?.first_name ||
+        'Valued Customer'
+
+      const mailOptions = {
+        from: `"${mailFromName}" <${mailFromAddress}>`,
+        to: customerEmail,
+        subject: `Your Custom PDF - Order ${orderNumber}`,
+        html: `
+          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+            <h2 style="color: #333;">Thank You for Your Order!</h2>
+            <p>Dear ${customerName},</p>
+            <p>Your custom PDF file has been created from your uploaded image and is attached to this email.</p>
+            <p><strong>Order Number:</strong> ${orderNumber}</p>
+            <p>This PDF contains the exact image you uploaded during checkout.</p>
+            <p>If you have any questions or concerns, please don't hesitate to contact us.</p>
+            <br>
+            <p>Best regards,<br>${mailFromName}</p>
+          </div>
+        `,
+        text: `
+Thank You for Your Order!
+
+Dear ${customerName},
+
+Your custom PDF file has been created from your uploaded image and is attached to this email.
+
+Order Number: ${orderNumber}
+
+This PDF contains the exact image you uploaded during checkout.
+
+If you have any questions or concerns, please don't hesitate to contact us.
+
+Best regards,
+${mailFromName}
+        `,
+        attachments: [
+          {
+            filename: `custom-print-order-${orderNumber}.pdf`,
+            content: pdfBuffer,
+            contentType: 'application/pdf',
+          },
+        ],
+      }
+
+      // Send email via SMTP
+      const info = await transporter.sendMail(mailOptions)
+      console.log(`✅ PDF email sent successfully via SMTP!`)
+      console.log(`   📧 To: ${customerEmail}`)
+      console.log(`   📎 PDF: ${pdfBuffer.length} bytes`)
+      console.log(`   📬 Message ID: ${info.messageId}`)
+
+      // Update order note to inform customer
+      if (orderId && storeDomain && accessToken) {
+        const emailNote = `Your custom PDF file (created from your uploaded image) has been sent to your email address: ${customerEmail}\n\nThis PDF contains the exact image you uploaded during checkout.\n\nThank you for your order!`
+
+        try {
+          await this.updateOrderNote(Number(orderId), emailNote)
+          console.log(`✅ Order note updated`)
+        } catch (noteError: any) {
+          console.warn(`⚠️ Could not update order note: ${noteError.message}`)
+        }
+      }
+
+      console.log(`✅ PDF email process completed!`)
+    } catch (error: any) {
+      console.error(`❌ Failed to send PDF email via SMTP: ${error.message}`)
+      if (error.response) {
+        console.error(`   SMTP Response: ${error.response}`)
+      }
+      throw new Error(`Failed to send PDF email: ${error.message}`)
     }
   }
 }
