@@ -4,7 +4,6 @@ import fs from 'node:fs'
 import FormData from 'form-data'
 import Env from '#start/env'
 import PDFDocument from 'pdfkit'
-import nodemailer from 'nodemailer'
 export default class BookingController {
   async orderCheckout({ request, response }: HttpContext) {
     try {
@@ -2101,6 +2100,72 @@ export default class BookingController {
       console.log('📧 Processing PDF email order...')
       console.log(`📦 Order ID: ${shopifyOrder.id}`)
 
+      // CRITICAL: Verify this order contains the correct variant ID before processing
+      const PDF_EMAIL_VARIANT_ID = '46706798985382'
+      const hasPdfEmailVariant = shopifyOrder.line_items?.some(
+        (item: any) => String(item.variant_id) === PDF_EMAIL_VARIANT_ID
+      )
+
+      if (!hasPdfEmailVariant) {
+        console.error(
+          `❌ SECURITY CHECK FAILED: Order ${shopifyOrder.id} does not contain variant ${PDF_EMAIL_VARIANT_ID}`
+        )
+        console.error(`   Order line items:`, JSON.stringify(shopifyOrder.line_items, null, 2))
+        return response.badRequest({
+          message: `Order does not contain required variant ${PDF_EMAIL_VARIANT_ID}`,
+          orderId: shopifyOrder.id,
+          reason: 'Variant validation failed',
+        })
+      }
+
+      console.log(`✅ Variant ${PDF_EMAIL_VARIANT_ID} confirmed in order ${shopifyOrder.id}`)
+
+      // DEDUPLICATION: Check if email has already been sent for this order
+      const emailSentMarker = 'PDF_EMAIL_SENT'
+      const orderNote = shopifyOrder.note || ''
+      if (orderNote.includes(emailSentMarker)) {
+        console.log(
+          `⏭️ Email already sent for order ${shopifyOrder.id}, skipping duplicate processing`
+        )
+        return response.ok({
+          message: 'Email already sent for this order',
+          orderId: shopifyOrder.id,
+          skipped: true,
+        })
+      }
+
+      // Also check fresh order note from Shopify API (in case webhook note is stale)
+      try {
+        const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
+        const accessToken = process.env.SHOPIFY_ACCESS_TOKEN
+        if (storeDomain && accessToken) {
+          const orderResponse = await axios.get(
+            `https://${storeDomain}/admin/api/2024-07/orders/${shopifyOrder.id}.json?fields=id,note`,
+            {
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Shopify-Access-Token': accessToken,
+              },
+              timeout: 5000,
+            }
+          )
+          const freshOrderNote = orderResponse.data?.order?.note || ''
+          if (freshOrderNote.includes(emailSentMarker)) {
+            console.log(
+              `⏭️ Email already sent for order ${shopifyOrder.id} (found in fresh order note), skipping duplicate processing`
+            )
+            return response.ok({
+              message: 'Email already sent for this order',
+              orderId: shopifyOrder.id,
+              skipped: true,
+            })
+          }
+        }
+      } catch (checkError: any) {
+        // If we can't check, continue processing (better to send duplicate than miss an email)
+        console.warn(`⚠️ Could not check fresh order note for duplicates: ${checkError.message}`)
+      }
+
       // IMPORTANT: Get the EXACT image URL from draft order note (not from order note which might be outdated)
       console.log('🔍 Step 1: Getting draft order note with image URL...')
       let imageUrl: string | null = null
@@ -2137,17 +2202,19 @@ export default class BookingController {
 
       // Fallback: Try order note if draft order note didn't work
       if (!imageUrl) {
-        const orderNote = shopifyOrder.note || ''
-        console.log(`📋 Fallback: Checking order note: ${orderNote.substring(0, 300)}`)
+        const fallbackOrderNote = shopifyOrder.note || ''
+        console.log(`📋 Fallback: Checking order note: ${fallbackOrderNote.substring(0, 300)}`)
 
-        const imageUrlMatch1 = orderNote.match(/CUSTOM_IMAGE_URL:(https?:\/\/[^\s\n]+)/)
+        const imageUrlMatch1 = fallbackOrderNote.match(/CUSTOM_IMAGE_URL:(https?:\/\/[^\s\n]+)/)
         if (imageUrlMatch1 && imageUrlMatch1[1]) {
           imageUrl = imageUrlMatch1[1].trim()
           console.log(`✅ Found image URL from order note: ${imageUrl}`)
         }
 
         if (!imageUrl) {
-          const imageUrlMatch2 = orderNote.match(/(https?:\/\/shopify-staged-uploads[^\s\n]+)/)
+          const imageUrlMatch2 = fallbackOrderNote.match(
+            /(https?:\/\/shopify-staged-uploads[^\s\n]+)/
+          )
           if (imageUrlMatch2 && imageUrlMatch2[1]) {
             imageUrl = imageUrlMatch2[1].trim()
             console.log(`✅ Found image URL (fallback pattern): ${imageUrl}`)
@@ -2246,8 +2313,51 @@ export default class BookingController {
       const pdfBuffer = await this.convertImageToPdf(imageBuffer)
       console.log(`✅ PDF created successfully (${pdfBuffer.length} bytes)`)
 
-      // Send email via Shopify
-      console.log('📤 Sending email via Shopify...')
+      // CRITICAL: Final deduplication check right before sending (prevent race condition)
+      // Check one more time if email was sent while we were processing
+      try {
+        const finalCheckStoreDomain = process.env.SHOPIFY_STORE_DOMAIN
+        const finalCheckAccessToken = process.env.SHOPIFY_ACCESS_TOKEN
+        if (finalCheckStoreDomain && finalCheckAccessToken) {
+          const finalCheckResponse = await axios.get(
+            `https://${finalCheckStoreDomain}/admin/api/2024-07/orders/${shopifyOrder.id}.json?fields=id,note`,
+            {
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Shopify-Access-Token': finalCheckAccessToken,
+              },
+              timeout: 5000,
+            }
+          )
+          const finalOrderNote = finalCheckResponse.data?.order?.note || ''
+          if (finalOrderNote.includes(emailSentMarker)) {
+            console.log(
+              `⏭️ Email already sent for order ${shopifyOrder.id} (final check before sending), skipping duplicate`
+            )
+            return response.ok({
+              message: 'Email already sent for this order',
+              orderId: shopifyOrder.id,
+              skipped: true,
+            })
+          }
+
+          // ATOMIC LOCK: Add marker to order note BEFORE sending email (prevents race condition)
+          const lockNote = `${finalOrderNote}\n\nPDF_EMAIL_SENT`
+          try {
+            await this.updateOrderNote(Number(shopifyOrder.id), lockNote)
+            console.log(`🔒 Lock acquired: Added PDF_EMAIL_SENT marker to order ${shopifyOrder.id}`)
+          } catch (lockError: any) {
+            console.warn(`⚠️ Could not add lock marker: ${lockError.message}`)
+            // Continue anyway - better to send duplicate than miss email
+          }
+        }
+      } catch (finalCheckError: any) {
+        console.warn(`⚠️ Could not perform final duplicate check: ${finalCheckError.message}`)
+        // Continue anyway - better to send duplicate than miss email
+      }
+
+      // Send email via Mailjet
+      console.log('📤 Sending email via Mailjet...')
       await this.sendEmailViaShopify(customerEmail, pdfBuffer, shopifyOrder)
 
       console.log('✅ PDF email sent successfully!')
@@ -2323,54 +2433,51 @@ export default class BookingController {
   }
 
   /**
-   * Send email with PDF attachment directly to customer via SMTP
+   * Send email with PDF attachment directly to customer via Mailjet API v3.1
+   * ONLY for variant ID 46706798985382
    */
   private async sendEmailViaShopify(
     customerEmail: string,
     pdfBuffer: Buffer,
     shopifyOrder: any
   ): Promise<void> {
+    // FINAL SECURITY CHECK: Verify variant ID before sending email
+    const PDF_EMAIL_VARIANT_ID = '46706798985382'
+    const hasPdfEmailVariant = shopifyOrder.line_items?.some(
+      (item: any) => String(item.variant_id) === PDF_EMAIL_VARIANT_ID
+    )
+
+    if (!hasPdfEmailVariant) {
+      const errorMsg = `SECURITY: Cannot send email - Order ${shopifyOrder.id} does not contain variant ${PDF_EMAIL_VARIANT_ID}`
+      console.error(`❌ ${errorMsg}`)
+      throw new Error(errorMsg)
+    }
+
     const storeDomain = process.env.SHOPIFY_STORE_DOMAIN
     const accessToken = process.env.SHOPIFY_ACCESS_TOKEN
 
-    // SMTP configuration from .env
-    const smtpHost = process.env.SMTP_HOST
-    const smtpPort = process.env.SMTP_PORT ? Number.parseInt(process.env.SMTP_PORT) : 587
-    const smtpUsername = process.env.SMTP_USERNAME
-    const smtpPassword = process.env.SMTP_PASSWORD
-    const mailFromAddress = process.env.mail_from_address || smtpUsername
-    const mailFromName = process.env.MAIL_FROM_NAME || 'Abendsoft'
+    // Mailjet configuration from .env
+    const mailjetApiKey = Env.get('MAILJET_API_KEY') || process.env.MAILJET_API_KEY
+    const mailjetApiSecret = Env.get('MAILJET_API_SECRET') || process.env.MAILJET_API_SECRET
+    const mailjetFromEmail =
+      Env.get('MAILJET_FROM_EMAIL') || process.env.MAILJET_FROM_EMAIL || 'info@memoraya.com'
+    const mailjetFromName =
+      Env.get('MAILJET_FROM_NAME') || process.env.MAILJET_FROM_NAME || 'Abendsoft'
 
-    if (!smtpHost || !smtpUsername || !smtpPassword) {
+    if (!mailjetApiKey || !mailjetApiSecret) {
       throw new Error(
-        'SMTP credentials not configured. Please check SMTP_HOST, SMTP_USERNAME, and SMTP_PASSWORD in .env'
+        'Mailjet credentials not configured. Please check MAILJET_API_KEY and MAILJET_API_SECRET in .env'
       )
     }
 
     const orderId = shopifyOrder.id
     const orderName = shopifyOrder.name || `#${shopifyOrder.order_number || orderId}`
 
-    console.log(`📧 Sending PDF via SMTP to customer email: ${customerEmail}`)
+    console.log(`📧 Sending PDF via Mailjet to customer email: ${customerEmail}`)
     console.log(`📎 PDF size: ${pdfBuffer.length} bytes`)
     console.log(`📦 Order: ${orderName}`)
-    console.log(`🔧 SMTP Host: ${smtpHost}:${smtpPort}`)
 
     try {
-      // Create SMTP transporter
-      const transporter = nodemailer.createTransport({
-        host: smtpHost,
-        port: smtpPort,
-        secure: smtpPort === 465, // true for 465, false for other ports
-        auth: {
-          user: smtpUsername,
-          pass: smtpPassword,
-        },
-      })
-
-      // Verify SMTP connection
-      await transporter.verify()
-      console.log(`✅ SMTP connection verified successfully`)
-
       // Prepare email content
       const orderNumber = shopifyOrder.order_number || orderId
       const customerName =
@@ -2378,23 +2485,27 @@ export default class BookingController {
         shopifyOrder.billing_address?.first_name ||
         'Valued Customer'
 
-      const mailOptions = {
-        from: `"${mailFromName}" <${mailFromAddress}>`,
-        to: customerEmail,
-        subject: `Your Custom PDF - Order ${orderNumber}`,
-        html: `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-            <h2 style="color: #333;">Thank You for Your Order!</h2>
-            <p>Dear ${customerName},</p>
-            <p>Your custom PDF file has been created from your uploaded image and is attached to this email.</p>
-            <p><strong>Order Number:</strong> ${orderNumber}</p>
-            <p>This PDF contains the exact image you uploaded during checkout.</p>
-            <p>If you have any questions or concerns, please don't hesitate to contact us.</p>
-            <br>
-            <p>Best regards,<br>${mailFromName}</p>
-          </div>
-        `,
-        text: `
+      // Convert PDF buffer to base64 for Mailjet attachment
+      const pdfBase64 = pdfBuffer.toString('base64')
+
+      // Mailjet API v3.1 endpoint
+      const endpoint = 'https://api.mailjet.com/v3.1/send'
+
+      // Prepare email payload for Mailjet API v3.1
+      const payload = {
+        Messages: [
+          {
+            From: {
+              Email: mailjetFromEmail,
+              Name: mailjetFromName,
+            },
+            To: [
+              {
+                Email: customerEmail,
+              },
+            ],
+            Subject: `Your Custom PDF - Order ${orderNumber}`,
+            TextPart: `
 Thank You for Your Order!
 
 Dear ${customerName},
@@ -2408,31 +2519,58 @@ This PDF contains the exact image you uploaded during checkout.
 If you have any questions or concerns, please don't hesitate to contact us.
 
 Best regards,
-${mailFromName}
-        `,
-        attachments: [
-          {
-            filename: `custom-print-order-${orderNumber}.pdf`,
-            content: pdfBuffer,
-            contentType: 'application/pdf',
+${mailjetFromName}
+            `.trim(),
+            HTMLPart: `
+          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+            <h2 style="color: #333;">Thank You for Your Order!</h2>
+            <p>Dear ${customerName},</p>
+            <p>Your custom PDF file has been created from your uploaded image and is attached to this email.</p>
+            <p><strong>Order Number:</strong> ${orderNumber}</p>
+            <p>This PDF contains the exact image you uploaded during checkout.</p>
+            <p>If you have any questions or concerns, please don't hesitate to contact us.</p>
+            <br>
+            <p>Best regards,<br>${mailjetFromName}</p>
+          </div>
+            `.trim(),
+            Attachments: [
+              {
+                ContentType: 'application/pdf',
+                Filename: `custom-print-order-${orderNumber}.pdf`,
+                Base64Content: pdfBase64,
+              },
+            ],
           },
         ],
       }
 
-      // Send email via SMTP
-      const info = await transporter.sendMail(mailOptions)
-      console.log(`✅ PDF email sent successfully via SMTP!`)
+      console.log(`📤 Sending to Mailjet API: ${endpoint}`)
+      console.log(`📋 Payload prepared (PDF attachment: ${pdfBuffer.length} bytes)`)
+
+      // Send email via Mailjet API v3.1
+      // Mailjet uses Basic Auth: base64(api_key:api_secret)
+      const authString = Buffer.from(`${mailjetApiKey}:${mailjetApiSecret}`).toString('base64')
+
+      const mailjetResponse = await axios.post(endpoint, payload, {
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Basic ${authString}`,
+        },
+        timeout: 30000,
+      })
+
+      console.log(`✅ PDF email sent successfully via Mailjet!`)
       console.log(`   📧 To: ${customerEmail}`)
       console.log(`   📎 PDF: ${pdfBuffer.length} bytes`)
-      console.log(`   📬 Message ID: ${info.messageId}`)
+      console.log(`   📬 Response:`, JSON.stringify(mailjetResponse.data, null, 2))
 
-      // Update order note to inform customer
+      // Update order note to inform customer and mark as sent (prevent duplicates)
       if (orderId && storeDomain && accessToken) {
-        const emailNote = `Your custom PDF file (created from your uploaded image) has been sent to your email address: ${customerEmail}\n\nThis PDF contains the exact image you uploaded during checkout.\n\nThank you for your order!`
+        const emailNote = `Your custom PDF file (created from your uploaded image) has been sent to your email address: ${customerEmail}\n\nThis PDF contains the exact image you uploaded during checkout.\n\nThank you for your order!\n\nPDF_EMAIL_SENT`
 
         try {
           await this.updateOrderNote(Number(orderId), emailNote)
-          console.log(`✅ Order note updated`)
+          console.log(`✅ Order note updated with email sent marker`)
         } catch (noteError: any) {
           console.warn(`⚠️ Could not update order note: ${noteError.message}`)
         }
@@ -2440,9 +2578,11 @@ ${mailFromName}
 
       console.log(`✅ PDF email process completed!`)
     } catch (error: any) {
-      console.error(`❌ Failed to send PDF email via SMTP: ${error.message}`)
+      console.error(`❌ Failed to send PDF email via Mailjet: ${error.message}`)
       if (error.response) {
-        console.error(`   SMTP Response: ${error.response}`)
+        console.error(`   Status: ${error.response.status}`)
+        console.error(`   Status Text: ${error.response.statusText}`)
+        console.error(`   Response Data:`, JSON.stringify(error.response.data, null, 2))
       }
       throw new Error(`Failed to send PDF email: ${error.message}`)
     }
