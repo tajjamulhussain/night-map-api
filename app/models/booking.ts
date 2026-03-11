@@ -24,6 +24,33 @@ export default class Booking extends BaseModel {
   declare price: string
 
   @column()
+  declare location: string
+
+  @column()
+  declare date: string
+
+  @column()
+  declare time: string
+
+  @column()
+  declare varients: string
+
+  @column()
+  declare color: string
+
+  @column()
+  declare size: string
+
+  @column()
+  declare registration: string
+
+  @column()
+  declare frame: string
+
+  @column()
+  declare type: string
+
+  @column()
   declare status: 'in-process' | 'canceled' | 'completed'
 
   @column.dateTime({
